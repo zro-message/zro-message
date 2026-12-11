@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+*.wal
+*.spill
+docs/benchmarks/raw/
+/docs
+/sdk

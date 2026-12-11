@@ -1,0 +1,18 @@
+[package]
+name = "zro-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Edge protocol compatibility gateways (NATS Text & MQTT 3.1.1) for zromessage"
+
+[dependencies]
+rustc-hash.workspace = true
+zro-client.workspace = true
+zro-proto = { workspace = true, features = ["uuidv7-gen"] }
+
+[dev-dependencies]
+rcgen.workspace = true
+zro-runtime.workspace = true
+zro-security.workspace = true
+zro-telemetry.workspace = true

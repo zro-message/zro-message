@@ -1,0 +1,25 @@
+[package]
+name = "zro-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-copy binary wire protocol (ZROv1) for zromessage"
+
+[features]
+default = []
+# Client/SDK-only monotonic UUIDv7 generator. Disabled on broker (`zrod`) so the broker
+# compiles with zero UUID generation logic and strictly validates client-supplied UUIDv7s.
+uuidv7-gen = []
+
+[dependencies]
+crc32c.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "proto_bench"
+harness = false
+required-features = ["uuidv7-gen"]

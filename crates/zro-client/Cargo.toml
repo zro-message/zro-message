@@ -1,0 +1,18 @@
+[package]
+name = "zro-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Official low-latency native Rust SDK for zromessage (client-side UUIDv7 + Smart 1-Hop Cluster Routing)"
+
+[dependencies]
+rustc-hash.workspace = true
+rustls.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+zro-cluster.workspace = true
+zro-proto = { workspace = true, features = ["uuidv7-gen"] }
+
+[dev-dependencies]
+zro-runtime.workspace = true

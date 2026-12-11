@@ -1,0 +1,14 @@
+[package]
+name = "zroctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Admin & developer CLI for zromessage (cluster status, pub, sub, cancel, update, ping)"
+
+[dependencies]
+clap.workspace = true
+zro-client.workspace = true
+zro-cluster.workspace = true
+zro-proto = { workspace = true, features = ["uuidv7-gen"] }
+zro-security.workspace = true

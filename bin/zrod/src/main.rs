@@ -1,0 +1,369 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use clap::Parser;
+use zro_cluster::{ClusterConfig, ClusterPeer};
+use zro_gateway::{MqttGateway, MqttGatewayConfig, NatsGateway, NatsGatewayConfig};
+use zro_mem::{PAGE_SIZE, SlabClass, SlabPool};
+use zro_runtime::{BrokerConfig, BrokerServer, probe_io_uring};
+use zro_security::{SecurityPolicy, TlsGateway, build_server_config_from_pem};
+use zro_telemetry::MetricsServer;
+
+static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    STOP_SIGNAL.store(true, Ordering::SeqCst);
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "zrod",
+    version,
+    about = "zromessage hybrid low-latency message broker"
+)]
+struct Args {
+    /// TCP listen address (shared across all shards via SO_REUSEPORT)
+    #[arg(long, default_value = "127.0.0.1:7222")]
+    listen: SocketAddr,
+
+    /// Number of Thread-per-Core shards (defaults to available CPUs)
+    #[arg(long)]
+    shards: Option<usize>,
+
+    /// Disable CPU core pinning for shard threads
+    #[arg(long, default_value_t = false)]
+    no_pin: bool,
+
+    /// Force POSIX poll fallback instead of Linux io_uring
+    #[arg(long, default_value_t = false)]
+    force_poll: bool,
+
+    /// Persistence directory enabling Tier 1 O_DIRECT WAL + crash recovery + Spill-to-Disk
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// Disable fdatasync on WAL group commits (benchmark / dev mode only)
+    #[arg(long, default_value_t = false)]
+    no_wal_sync: bool,
+
+    /// Maximum NACK retries before automatic Dead-Letter Subject routing (`dlq.<subject>`)
+    #[arg(long, default_value_t = 3)]
+    max_retries: u16,
+
+    /// Durable in-flight ACK timeout in milliseconds (0 disables timeout redelivery sweep)
+    #[arg(long, default_value_t = 30_000)]
+    ack_wait_ms: u64,
+
+    /// Cluster node ID (must be set alongside --peers to join a Multi-Raft cluster)
+    #[arg(long)]
+    node_id: Option<u32>,
+
+    /// Comma-separated cluster peers: `id=client_addr=raft_addr,...`
+    #[arg(long)]
+    peers: Option<String>,
+
+    /// Fixed-K Partition Raft Groups per cluster (default: 64)
+    #[arg(long, default_value_t = 64)]
+    partitions: u16,
+
+    /// Optional shared secret for HMAC-SHA256 authentication on the inter-node Raft TCP port
+    #[arg(long)]
+    raft_secret: Option<String>,
+
+    /// Committed Raft entries per partition before taking a state-machine snapshot & compacting (0 disables)
+    #[arg(long, default_value_t = 1_000)]
+    raft_snapshot_threshold: u64,
+
+    /// Optional Prometheus `/metrics` & `/healthz` HTTP listen address (e.g. 127.0.0.1:9100)
+    #[arg(long)]
+    metrics_listen: Option<SocketAddr>,
+
+    /// Optional NATS Text Protocol gateway listen address (e.g. 127.0.0.1:4222)
+    #[arg(long)]
+    nats_listen: Option<SocketAddr>,
+
+    /// Optional MQTT 3.1.1 gateway listen address (e.g. 127.0.0.1:1883)
+    #[arg(long)]
+    mqtt_listen: Option<SocketAddr>,
+
+    /// Optional TLS 1.3 listen address (requires --tls-cert and --tls-key)
+    #[arg(long)]
+    tls_listen: Option<SocketAddr>,
+
+    /// PEM certificate chain file path for TLS 1.3 gateway
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+
+    /// PEM private key file path for TLS 1.3 gateway
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+
+    /// Require bearer token authentication on all native client connections (and gateways)
+    #[arg(long)]
+    auth_token: Option<String>,
+
+    /// Path to multi-tenant RBAC & rate-quota security configuration file
+    #[arg(long)]
+    security_config: Option<PathBuf>,
+
+    /// Probe OS/kernel capabilities (io_uring, page-aligned slabs, CPU cores) and exit
+    #[arg(long, default_value_t = false)]
+    check: bool,
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("zrod error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args = Args::parse();
+    let detected_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let shards = args.shards.unwrap_or(detected_cpus).max(1);
+    let uring_ready = probe_io_uring();
+
+    println!("zrod v{} — zromessage broker", env!("CARGO_PKG_VERSION"));
+    println!(
+        "  OS / Arch       : {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("  CPU Cores       : {detected_cpus} (configured shards: {shards})");
+    println!(
+        "  I/O Backend     : {}",
+        if uring_ready && !args.force_poll {
+            "Linux io_uring (native, READY)"
+        } else {
+            "POSIX poll fallback"
+        }
+    );
+    println!(
+        "  Protocol        : ZROv1 (header={}B, SDK-generated UUIDv7 validated by broker, max_frame={}KiB, max_chunked={}MiB)",
+        zro_proto::HEADER_LEN,
+        zro_proto::MAX_FRAME_BODY_LEN / 1024,
+        zro_proto::MAX_CHUNKED_PAYLOAD_LEN / (1024 * 1024)
+    );
+    println!(
+        "  Routing Modes   : Broadcast (0) | 1-to-1 (1) | MaxConsumers (N) | Scheduled Delay | Cancel & Update (UUIDv7)"
+    );
+    println!(
+        "  Edge Ecosystem  : TLS 1.3 (rustls) | RBAC & Quotas | Prometheus /metrics | NATS (:4222) | MQTT (:1883)"
+    );
+
+    if args.check {
+        let test_pool = SlabPool::new(SlabClass::B4K, 64);
+        let (arena_ptr, arena_bytes) = test_pool.arena_raw_parts();
+        let aligned = (arena_ptr as usize) % PAGE_SIZE == 0;
+        println!(
+            "  Slab Pool Test  : 64 x 4KiB = {} KiB (page-aligned={aligned})",
+            arena_bytes / 1024
+        );
+        println!("Capability check PASSED.");
+        return Ok(());
+    }
+
+    // Validate cluster flags BEFORE booting anything (`rt#28`).
+    let cluster = match (args.node_id, args.peers.as_deref()) {
+        (Some(self_id), Some(peer_spec)) => {
+            let mut peers = Vec::new();
+            for entry in peer_spec.split(',').filter(|s| !s.is_empty()) {
+                let parts: Vec<&str> = entry.split('=').collect();
+                if parts.len() != 3 {
+                    return Err(format!(
+                        "invalid --peers entry '{entry}', expected id=client_addr=raft_addr"
+                    ));
+                }
+                let node_id: u32 = parts[0]
+                    .parse()
+                    .map_err(|e| format!("invalid node_id '{}' in --peers: {e}", parts[0]))?;
+                peers.push(ClusterPeer {
+                    node_id,
+                    client_addr: parts[1].to_owned(),
+                    raft_addr: parts[2].to_owned(),
+                });
+            }
+            let cfg = ClusterConfig {
+                self_id,
+                peers,
+                num_partitions: args.partitions,
+                data_dir: args.data_dir.clone(),
+                wal_sync: !args.no_wal_sync,
+                timings: Default::default(),
+            };
+            cfg.validate()
+                .map_err(|e| format!("invalid cluster config: {e}"))?;
+            Some(cfg)
+        }
+        (Some(_), None) => {
+            return Err("--node-id requires --peers (refusing to silently boot standalone)".into());
+        }
+        (None, Some(_)) => {
+            return Err("--peers requires --node-id (refusing to silently boot standalone)".into());
+        }
+        (None, None) => None,
+    };
+
+    // Validate security flags BEFORE booting.
+    let (security, gateway_auth_token) = match (args.security_config.as_ref(), args.auth_token) {
+        (Some(_), Some(_)) => {
+            return Err("cannot specify both --security-config and --auth-token".into());
+        }
+        (Some(path), None) => {
+            let policy = SecurityPolicy::from_config_file(path).map_err(|e| {
+                format!("failed to load --security-config '{}': {e}", path.display())
+            })?;
+            (policy, None)
+        }
+        (None, Some(tok)) => {
+            if tok.is_empty() {
+                return Err("--auth-token must not be empty".into());
+            }
+            let policy = SecurityPolicy::single_token(tok.clone());
+            (policy, Some(tok))
+        }
+        (None, None) => (SecurityPolicy::open(), None),
+    };
+
+    // Validate TLS flags and load cert/key BEFORE starting broker or gateways (`rt#28`).
+    let tls_cfg = match args.tls_listen {
+        Some(addr) => {
+            let cert_path = args
+                .tls_cert
+                .as_ref()
+                .ok_or_else(|| "--tls-cert is required when --tls-listen is set".to_owned())?;
+            let key_path = args
+                .tls_key
+                .as_ref()
+                .ok_or_else(|| "--tls-key is required when --tls-listen is set".to_owned())?;
+            let cert_pem = fs::read(cert_path)
+                .map_err(|e| format!("failed to read --tls-cert '{}': {e}", cert_path.display()))?;
+            let key_pem = fs::read(key_path)
+                .map_err(|e| format!("failed to read --tls-key '{}': {e}", key_path.display()))?;
+            let cfg = build_server_config_from_pem(&cert_pem, &key_pem)
+                .map_err(|e| format!("failed to build TLS 1.3 config: {e}"))?;
+            Some((addr, cfg))
+        }
+        None => None,
+    };
+
+    unsafe {
+        libc::signal(libc::SIGINT, handle_signal as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handle_signal as libc::sighandler_t);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
+    let handle = BrokerServer::start(BrokerConfig {
+        listen_addr: args.listen,
+        shards,
+        pin_cores: !args.no_pin,
+        ring_entries: 4096,
+        mesh_ring_capacity: 8192,
+        force_poll_fallback: args.force_poll,
+        data_dir: args.data_dir,
+        wal_sync: !args.no_wal_sync,
+        max_retries: args.max_retries,
+        ack_wait_ms: args.ack_wait_ms,
+        cluster,
+        raft_secret: args.raft_secret,
+        raft_snapshot_threshold: args.raft_snapshot_threshold,
+        security,
+        ..BrokerConfig::default()
+    })
+    .map_err(|e| format!("failed to start zrod broker: {e}"))?;
+
+    let backend_addr = handle.local_addr();
+    println!(
+        "Listening on {} ({}, {} shards).",
+        backend_addr,
+        handle.backend_name(),
+        handle.shards()
+    );
+
+    let metrics_srv = match args.metrics_listen {
+        Some(addr) => {
+            let srv =
+                MetricsServer::start_with_health(addr, handle.metrics(), handle.health_flag())
+                    .map_err(|e| format!("failed to start metrics server on {addr}: {e}"))?;
+            println!("  Prometheus HTTP : http://{}/metrics", srv.local_addr());
+            Some(srv)
+        }
+        None => None,
+    };
+
+    let nats_gw = match args.nats_listen {
+        Some(addr) => {
+            let cfg = NatsGatewayConfig {
+                auth_token: gateway_auth_token.clone(),
+                ..Default::default()
+            };
+            let gw = NatsGateway::start_with_config(addr, backend_addr, cfg)
+                .map_err(|e| format!("failed to start NATS gateway on {addr}: {e}"))?;
+            println!("  NATS Gateway    : {}", gw.local_addr());
+            Some(gw)
+        }
+        None => None,
+    };
+
+    let mqtt_gw = match args.mqtt_listen {
+        Some(addr) => {
+            let cfg = MqttGatewayConfig {
+                auth_token: gateway_auth_token.clone(),
+                ..Default::default()
+            };
+            let gw = MqttGateway::start_with_config(addr, backend_addr, cfg)
+                .map_err(|e| format!("failed to start MQTT gateway on {addr}: {e}"))?;
+            println!("  MQTT Gateway    : {}", gw.local_addr());
+            Some(gw)
+        }
+        None => None,
+    };
+
+    let tls_gw = match tls_cfg {
+        Some((addr, cfg)) => {
+            let gw = TlsGateway::start(addr, backend_addr, cfg)
+                .map_err(|e| format!("failed to start TLS 1.3 gateway on {addr}: {e}"))?;
+            println!("  TLS 1.3 Gateway : {}", gw.local_addr());
+            Some(gw)
+        }
+        None => None,
+    };
+
+    println!("Press Ctrl+C to stop.");
+    let mut unhealthy_halt = false;
+    while !STOP_SIGNAL.load(Ordering::Relaxed) {
+        if !handle.is_healthy() {
+            if let Some(ref srv) = metrics_srv {
+                srv.set_healthy(false);
+            }
+            eprintln!("CRITICAL: broker/cluster reported unhealthy state; halting node.");
+            unhealthy_halt = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    println!("Shutting down zrod gracefully...");
+    drop(tls_gw);
+    drop(mqtt_gw);
+    drop(nats_gw);
+    drop(metrics_srv);
+    handle.shutdown();
+    println!("Shutdown complete.");
+
+    if unhealthy_halt {
+        Err("node halted due to unrecoverable shard or cluster persistence failure".into())
+    } else {
+        Ok(())
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "zro-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-lock cache-padded per-shard metrics and Prometheus HTTP exporter for zromessage"
+
+[dependencies]
+zro-mem.workspace = true

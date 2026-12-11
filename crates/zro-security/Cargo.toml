@@ -1,0 +1,16 @@
+[package]
+name = "zro-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Authentication, Wildcard Subject RBAC, Multi-Tenant Quotas, and TLS 1.3 edge termination for zromessage"
+
+[dependencies]
+libc.workspace = true
+rustc-hash.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

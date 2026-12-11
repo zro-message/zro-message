@@ -1,0 +1,14 @@
+[package]
+name = "zro-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Fixed-K Sharded Multi-Raft consensus engine (Pre-Vote, Leader Lease, Pipelined Replication) for zromessage"
+
+[dependencies]
+crc32c.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+zro-proto.workspace = true
+zro-storage.workspace = true

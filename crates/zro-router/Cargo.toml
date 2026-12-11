@@ -1,0 +1,13 @@
+[package]
+name = "zro-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Lock-free single-shard subject router, Timing Wheel, 8-lane WFQ priority, ACK/DLQ, and UUIDv7 Cancel/Update engine"
+
+[dependencies]
+rustc-hash.workspace = true
+zro-mem.workspace = true
+zro-proto.workspace = true
+zro-storage.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "zrod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "zromessage ultra-low-latency hybrid message broker daemon"
+
+[dependencies]
+clap.workspace = true
+libc.workspace = true
+zro-cluster.workspace = true
+zro-gateway.workspace = true
+zro-mem.workspace = true
+zro-proto.workspace = true
+zro-runtime.workspace = true
+zro-security.workspace = true
+zro-telemetry.workspace = true

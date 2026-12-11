@@ -1,0 +1,23 @@
+[package]
+name = "zro-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Thread-per-Core Linux io_uring + fallback network broker runtime for zromessage"
+
+[dependencies]
+crc32c.workspace = true
+libc.workspace = true
+rustc-hash.workspace = true
+socket2.workspace = true
+zro-cluster.workspace = true
+zro-mem.workspace = true
+zro-proto.workspace = true
+zro-router.workspace = true
+zro-security.workspace = true
+zro-storage.workspace = true
+zro-telemetry.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true

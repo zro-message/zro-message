@@ -1,0 +1,34 @@
+# Baseline Comparison Stack: NATS 2.10 (Core + JetStream) vs RabbitMQ 4.0
+# Pin explicit CPU sets for fair single-node comparison on Linux hosts.
+
+services:
+  nats:
+    image: nats:2.10-alpine
+    container_name: zro-bench-nats
+    command: ["-js", "-sd", "/data", "-m", "8222", "--max_payload", "16MB"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+    cpuset: "0-3"
+    mem_limit: 4g
+    volumes:
+      - nats_data:/data
+
+  rabbitmq:
+    image: rabbitmq:4.0-management-alpine
+    container_name: zro-bench-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+      - "5552:5552"
+    cpuset: "4-7"
+    mem_limit: 4g
+    environment:
+      RABBITMQ_DEFAULT_USER: bench
+      RABBITMQ_DEFAULT_PASS: bench
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+
+volumes:
+  nats_data:
+  rabbitmq_data:

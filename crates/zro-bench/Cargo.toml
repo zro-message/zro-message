@@ -1,0 +1,17 @@
+[package]
+name = "zro-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Open-loop benchmark harness (anti-coordinated omission) for zromessage vs NATS & RabbitMQ"
+
+[dependencies]
+clap.workspace = true
+hdrhistogram.workspace = true
+libc.workspace = true
+zro-client.workspace = true
+zro-cluster.workspace = true
+zro-mem.workspace = true
+zro-proto = { workspace = true, features = ["uuidv7-gen"] }
+zro-runtime.workspace = true

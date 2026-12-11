@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zro-proto",
+    "crates/zro-mem",
+    "crates/zro-storage",
+    "crates/zro-router",
+    "crates/zro-cluster",
+    "crates/zro-telemetry",
+    "crates/zro-security",
+    "crates/zro-runtime",
+    "crates/zro-client",
+    "crates/zro-gateway",
+    "crates/zro-bench",
+    "bin/zrod",
+    "bin/zroctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+zro-proto = { path = "crates/zro-proto" }
+zro-mem = { path = "crates/zro-mem" }
+zro-storage = { path = "crates/zro-storage" }
+zro-router = { path = "crates/zro-router" }
+zro-cluster = { path = "crates/zro-cluster" }
+zro-telemetry = { path = "crates/zro-telemetry" }
+zro-security = { path = "crates/zro-security" }
+zro-runtime = { path = "crates/zro-runtime" }
+zro-client = { path = "crates/zro-client" }
+zro-gateway = { path = "crates/zro-gateway" }
+crc32c = "0.6"
+thiserror = "2"
+hdrhistogram = "7"
+clap = { version = "4", features = ["derive"] }
+criterion = { version = "0.5", features = ["html_reports"] }
+libc = "0.2"
+rustc-hash = "2"
+socket2 = { version = "0.5", features = ["all"] }
+io-uring = "0.7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2"
+rcgen = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false
+
+[profile.bench]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = true

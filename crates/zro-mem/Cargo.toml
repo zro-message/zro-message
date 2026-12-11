@@ -1,0 +1,17 @@
+[package]
+name = "zro-mem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Page-aligned slab allocators, IoBuf traits, and wait-free SPSC rings for zromessage"
+
+[dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "mem_bench"
+harness = false
