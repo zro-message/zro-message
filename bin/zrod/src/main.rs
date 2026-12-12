@@ -140,6 +140,10 @@ struct Args {
     #[arg(long)]
     security_config: Option<PathBuf>,
 
+    /// Opt-in subject wildcard patterns using Last-Value / Conflation Mode (repeatable, e.g. --conflate-pattern "md.tick.>")
+    #[arg(long = "conflate-pattern")]
+    conflate_patterns: Vec<String>,
+
     /// Probe OS/kernel capabilities (io_uring, page-aligned slabs, CPU cores) and exit
     #[arg(long, default_value_t = false)]
     check: bool,
@@ -356,6 +360,7 @@ fn run() -> Result<(), String> {
         cluster,
         raft_secret,
         raft_snapshot_threshold: args.raft_snapshot_threshold,
+        conflation_patterns: args.conflate_patterns,
         security,
         ..BrokerConfig::default()
     })

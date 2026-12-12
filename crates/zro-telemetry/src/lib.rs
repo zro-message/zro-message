@@ -31,6 +31,7 @@ pub struct ShardCounters {
     pub rbac_denied: AtomicU64,
     pub quota_throttled: AtomicU64,
     pub mesh_overflow_dropped: AtomicU64,
+    pub msgs_conflated: AtomicU64,
 }
 
 /// Aggregated snapshot summed across all shards.
@@ -51,6 +52,7 @@ pub struct MetricsSnapshot {
     pub rbac_denied: u64,
     pub quota_throttled: u64,
     pub mesh_overflow_dropped: u64,
+    pub msgs_conflated: u64,
 }
 
 /// Shared metrics registry containing one cache-padded [`ShardCounters`] per broker shard.
@@ -90,6 +92,7 @@ impl BrokerMetrics {
             s.rbac_denied += c.rbac_denied.load(Ordering::Relaxed);
             s.quota_throttled += c.quota_throttled.load(Ordering::Relaxed);
             s.mesh_overflow_dropped += c.mesh_overflow_dropped.load(Ordering::Relaxed);
+            s.msgs_conflated += c.msgs_conflated.load(Ordering::Relaxed);
         }
         s
     }
@@ -144,6 +147,9 @@ impl BrokerMetrics {
                 "# HELP zro_mesh_overflow_dropped_total Cross-shard messages dropped due to overflow cap\n",
                 "# TYPE zro_mesh_overflow_dropped_total counter\n",
                 "zro_mesh_overflow_dropped_total {}\n",
+                "# HELP zro_msgs_conflated_total Pending messages superseded by Last-Value Conflation\n",
+                "# TYPE zro_msgs_conflated_total counter\n",
+                "zro_msgs_conflated_total {}\n",
             ),
             s.msgs_published,
             s.msgs_delivered,
@@ -160,6 +166,7 @@ impl BrokerMetrics {
             s.rbac_denied,
             s.quota_throttled,
             s.mesh_overflow_dropped,
+            s.msgs_conflated,
         )
     }
 }

@@ -565,3 +565,96 @@ fn batched_replicated_ack_prevents_redelivery_storm_on_failover() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+/// 5. Last-Value / Conflation Mode replaces pending ticks in-place & survives WAL recovery (`Feature #4`).
+#[test]
+fn conflation_mode_replaces_pending_and_survives_wal_recovery() {
+    let data_dir = unique_temp_dir("conflate-wal");
+
+    // Boot #1: publish 50 durable OneToOne ticks on conflated subject `md.tick.gold` with 0 consumers,
+    // plus 5 Broadcast quotes on `md.quote.eurusd`.
+    let handle1 = BrokerServer::start(BrokerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        shards: 2,
+        pin_cores: false,
+        data_dir: Some(data_dir.clone()),
+        wal_sync: false,
+        conflation_patterns: vec!["md.tick.>".to_owned(), "md.quote.*".to_owned()],
+        ..BrokerConfig::default()
+    })
+    .expect("start conflation broker");
+    let addr1 = handle1.local_addr();
+
+    let mut pub_cli = ZroClient::connect(addr1).expect("connect pub");
+    let mut last_tick_id = None;
+    for i in 1..=50u32 {
+        let (id, _) = pub_cli
+            .publish_durable(
+                "md.tick.gold",
+                format!("price-{i}").as_bytes(),
+                PublishOptions::one_to_one().with_crc(true),
+            )
+            .expect("pub tick");
+        last_tick_id = Some(id);
+    }
+    assert_eq!(
+        handle1.metrics().snapshot().msgs_conflated,
+        49,
+        "expected 49 superseded pending messages"
+    );
+
+    // Broadcast LVC check while live: publish 5 quotes, then subscribe -> gets latest immediately!
+    for i in 1..=5u32 {
+        pub_cli
+            .publish(
+                "md.quote.eurusd",
+                format!("1.090{i}").as_bytes(),
+                PublishOptions::broadcast(),
+            )
+            .expect("pub quote");
+    }
+    let mut qsub = ZroClient::connect(addr1).expect("connect quote sub");
+    qsub.subscribe("md.quote.*", 64).expect("sub quote");
+    let lvc_msg = qsub
+        .next_message(Some(Duration::from_secs(2)))
+        .expect("lvc recv")
+        .expect("lvc msg");
+    assert_eq!(lvc_msg.payload, b"1.0905");
+
+    drop(qsub);
+    drop(pub_cli);
+    handle1.shutdown();
+
+    // Boot #2: restart from WAL -> subscribe to `md.tick.gold` -> ONLY tick #50 is delivered!
+    let handle2 = BrokerServer::start(BrokerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        shards: 2,
+        pin_cores: false,
+        data_dir: Some(data_dir.clone()),
+        wal_sync: false,
+        conflation_patterns: vec!["md.tick.>".to_owned(), "md.quote.*".to_owned()],
+        ..BrokerConfig::default()
+    })
+    .expect("restart conflation broker");
+    let mut sub2 = ZroClient::connect(handle2.local_addr()).expect("connect sub2");
+    sub2.subscribe("md.tick.gold", 64).expect("sub tick");
+    let only_msg = sub2
+        .next_message(Some(Duration::from_secs(2)))
+        .expect("recv latest tick")
+        .expect("latest tick");
+    assert_eq!(only_msg.msg_uuid, last_tick_id.unwrap());
+    assert_eq!(only_msg.payload, b"price-50");
+    sub2.ack(&only_msg).expect("ack latest tick");
+
+    let extra = sub2
+        .next_message(Some(Duration::from_millis(120)))
+        .expect("no stale ticks");
+    assert!(
+        extra.is_none(),
+        "stale conflated tick resurrected: {extra:?}"
+    );
+
+    drop(sub2);
+    handle2.shutdown();
+    let _ = fs::remove_dir_all(&data_dir);
+}

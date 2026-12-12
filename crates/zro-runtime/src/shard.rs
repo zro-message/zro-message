@@ -1615,6 +1615,23 @@ impl ShardContext {
             &mut self.delivery_scratch,
         );
 
+        if let PublishOutcome::Conflated { replaced_uuid } = outcome {
+            self.metrics
+                .shard(self.shard_id as usize)
+                .msgs_conflated
+                .fetch_add(1, Ordering::Relaxed);
+            if durable && self.wal.is_some() {
+                self.stage_wal_record(
+                    &WalRecord::Delivered {
+                        msg_uuid: replaced_uuid,
+                        delivered_count: 0,
+                        completed: true,
+                    },
+                    local_writes,
+                );
+            }
+        }
+
         if durable && self.wal.is_some() {
             if let PublishOutcome::DispatchedNow { delivered } = outcome
                 && matches!(category.normalized(), DeliveryCategory::Broadcast)

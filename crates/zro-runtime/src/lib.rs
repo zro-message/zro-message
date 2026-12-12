@@ -65,6 +65,8 @@ pub struct BrokerConfig {
     /// Number of committed entries per Raft partition before taking a `ZRS1` state-machine
     /// snapshot and calling [`ClusterNode::compact_partition`] (`0` disables; default: 1,000).
     pub raft_snapshot_threshold: u64,
+    /// Opt-in subject wildcard patterns using Last-Value / Conflation Mode (`Feature #4`).
+    pub conflation_patterns: Vec<String>,
     /// Authentication, Wildcard RBAC, and Multi-Tenant Rate Quota policy (default: open).
     pub security: SecurityPolicy,
 }
@@ -90,6 +92,7 @@ impl Default for BrokerConfig {
             cluster: None,
             raft_secret: None,
             raft_snapshot_threshold: 1_000,
+            conflation_patterns: Vec::new(),
             security: SecurityPolicy::open(),
         }
     }
@@ -534,6 +537,9 @@ impl BrokerServer {
             let mut router = ShardRouter::new(now_ms);
             router.set_max_retries(config.max_retries);
             router.set_spill_enabled(config.data_dir.is_some());
+            if !config.conflation_patterns.is_empty() {
+                router.set_conflation_patterns(&config.conflation_patterns);
+            }
             let mut persisted_subjects = FxHashSet::default();
 
             let wal = if let Some(ref root) = config.data_dir {

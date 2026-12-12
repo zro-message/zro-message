@@ -260,11 +260,24 @@ pub enum PublishOutcome {
     DispatchedNow {
         delivered: u32,
     },
+    /// Message replaced an earlier unconsumed pending message on a conflated subject (`Feature #4`).
+    Conflated {
+        replaced_uuid: UuidV7,
+    },
     Scheduled,
     DuplicateIgnored,
     /// Rejected because the router reached a configured memory bound
     /// (`max_active_messages`, `max_pending_per_subject`, or `max_scheduled_entries`).
     RejectedCapacity,
+}
+
+#[derive(Debug, Clone)]
+struct LastValueEntry {
+    msg_uuid: UuidV7,
+    flags: FrameFlags,
+    deliver_at_ms: u64,
+    payload: SharedBuf,
+    ext: Option<SharedBuf>,
 }
 
 /// Single-shard lock-free router, Timing Wheel, 8-lane WFQ Priority, ACK/DLQ, and UUIDv7 lifecycle manager.
@@ -303,6 +316,15 @@ pub struct ShardRouter {
     max_pending_per_subject: usize,
     max_active_messages: usize,
     max_scheduled_entries: usize,
+
+    /// Opt-in Last-Value / Conflation Mode per subject pattern (`Feature #4`).
+    conflation_filters: Vec<SubjectFilter>,
+    /// Dense `O(1)` cache indexed by `subject_id` (zero pattern matching on hot path).
+    conflated_subjects: Vec<bool>,
+    /// Most recent unconsumed pending `OneToOne`/`MaxConsumers` UUID per conflated subject.
+    latest_pending_by_subject: FxHashMap<u32, UuidV7>,
+    /// Last-Value Cache (LVC) for conflated `Broadcast` subjects (delivered to new subscribers).
+    last_value_cache: FxHashMap<u32, LastValueEntry>,
 }
 
 impl ShardRouter {
@@ -330,7 +352,33 @@ impl ShardRouter {
             max_pending_per_subject: DEFAULT_MAX_PENDING_PER_SUBJECT,
             max_active_messages: DEFAULT_MAX_ACTIVE_MESSAGES,
             max_scheduled_entries: DEFAULT_MAX_SCHEDULED_ENTRIES,
+            conflation_filters: Vec::new(),
+            conflated_subjects: vec![false],
+            latest_pending_by_subject: FxHashMap::default(),
+            last_value_cache: FxHashMap::default(),
         }
+    }
+
+    /// Configure opt-in subject wildcard patterns that use Last-Value / Conflation Mode (`Feature #4`).
+    pub fn set_conflation_patterns(&mut self, patterns: &[String]) {
+        self.conflation_filters = patterns
+            .iter()
+            .filter_map(|p| SubjectFilter::try_parse(p))
+            .collect();
+        self.conflated_subjects.resize(self.subjects.len(), false);
+        for (idx, subj_opt) in self.subjects.iter().enumerate() {
+            self.conflated_subjects[idx] = subj_opt
+                .as_deref()
+                .is_some_and(|s| self.conflation_filters.iter().any(|f| f.matches(s)));
+        }
+    }
+
+    #[inline]
+    pub fn is_conflated_subject(&self, subject_id: u32) -> bool {
+        self.conflated_subjects
+            .get(subject_id as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn set_max_retries(&mut self, max_retries: u16) {
@@ -392,9 +440,12 @@ impl ShardRouter {
         if self.subjects.len() <= idx {
             self.subjects.resize(idx + 1, None);
             self.routes.resize(idx + 1, None);
+            self.conflated_subjects.resize(idx + 1, false);
         }
+        let is_conflated = self.conflation_filters.iter().any(|f| f.matches(&subject));
         self.subjects[idx] = Some(subject);
         self.routes[idx] = None;
+        self.conflated_subjects[idx] = is_conflated;
         true
     }
 
@@ -430,7 +481,51 @@ impl ShardRouter {
 
         if filter.is_valid() {
             let now_ms = self.last_now_ms;
+            // Deliver Last-Value Cache snapshots for matching conflated Broadcast subjects.
+            self.deliver_lvc_to_subscriber(key, &filter, out);
             self.drain_matching_subjects(&filter, now_ms, out);
+        }
+    }
+
+    fn deliver_lvc_to_subscriber(
+        &mut self,
+        key: SubscriberKey,
+        filter: &SubjectFilter,
+        out: &mut Vec<DeliveryAction>,
+    ) {
+        if self.last_value_cache.is_empty() {
+            return;
+        }
+        let mut matched: Vec<(u32, LastValueEntry)> = Vec::new();
+        for (&sid, entry) in &self.last_value_cache {
+            if let Some(name) = self.subject_name(sid)
+                && filter.matches(name)
+            {
+                matched.push((sid, entry.clone()));
+            }
+        }
+        matched.sort_unstable_by_key(|(sid, _)| *sid);
+        for (sid, entry) in matched {
+            let Some(sub) = self.subs.get_mut(&key) else {
+                break;
+            };
+            let plen = entry.payload.len() as u64;
+            if sub.msg_credits == 0 || sub.byte_credits < plen || sub.spilled_frames > 0 {
+                continue;
+            }
+            sub.msg_credits -= 1;
+            sub.byte_credits -= plen;
+            out.push(DeliveryAction {
+                target: key,
+                subject_id: sid,
+                msg_uuid: entry.msg_uuid,
+                category: DeliveryCategory::Broadcast,
+                flags: entry.flags,
+                deliver_at_ms: entry.deliver_at_ms,
+                payload: entry.payload,
+                ext: entry.ext,
+                spill_to_disk: false,
+            });
         }
     }
 
@@ -1351,6 +1446,18 @@ impl ShardRouter {
             let track_ack = Self::should_track_ack(flags);
             match category {
                 DeliveryCategory::Broadcast => {
+                    if self.is_conflated_subject(subject_id) {
+                        self.last_value_cache.insert(
+                            subject_id,
+                            LastValueEntry {
+                                msg_uuid,
+                                flags,
+                                deliver_at_ms,
+                                payload: payload.clone(),
+                                ext: ext.clone(),
+                            },
+                        );
+                    }
                     let delivered = self.dispatch_broadcast(
                         subject_id,
                         msg_uuid,
@@ -1388,9 +1495,25 @@ impl ShardRouter {
                             .insert(msg_uuid, TerminalKind::Delivered(1), now_ms);
                         return PublishOutcome::DispatchedNow { delivered: 1 };
                     }
-                    if self.msg_index.len() >= self.max_active_messages
-                        || self.pending_count_for_subject(subject_id)
-                            >= self.max_pending_per_subject
+                    // Last-Value / Conflation Mode (`Feature #4`): replace existing unconsumed
+                    // pending message for this subject in O(1) instead of queueing stale values!
+                    let mut replaced_uuid = None;
+                    if self.is_conflated_subject(subject_id)
+                        && let Some(old_uuid) = self.latest_pending_by_subject.remove(&subject_id)
+                        && let Some(old_msg) = self.msg_index.get(&old_uuid)
+                        && old_msg.in_pending
+                        && old_msg.already_delivered == 0
+                    {
+                        self.msg_index.remove(&old_uuid);
+                        self.remove_from_pending(subject_id, old_uuid);
+                        self.terminal_store
+                            .insert(old_uuid, TerminalKind::Delivered(0), now_ms);
+                        replaced_uuid = Some(old_uuid);
+                    }
+                    if replaced_uuid.is_none()
+                        && (self.msg_index.len() >= self.max_active_messages
+                            || self.pending_count_for_subject(subject_id)
+                                >= self.max_pending_per_subject)
                     {
                         return PublishOutcome::RejectedCapacity;
                     }
@@ -1415,6 +1538,12 @@ impl ShardRouter {
                         .entry(subject_id)
                         .or_default()
                         .push(flags.priority(), msg_uuid);
+                    if self.is_conflated_subject(subject_id) {
+                        self.latest_pending_by_subject.insert(subject_id, msg_uuid);
+                    }
+                    if let Some(old) = replaced_uuid {
+                        return PublishOutcome::Conflated { replaced_uuid: old };
+                    }
                     return PublishOutcome::DispatchedNow { delivered: 0 };
                 }
                 DeliveryCategory::MaxConsumers(cap) => {
@@ -2071,6 +2200,9 @@ impl ShardRouter {
     }
 
     fn remove_from_pending(&mut self, subject_id: u32, msg_uuid: UuidV7) {
+        if self.latest_pending_by_subject.get(&subject_id) == Some(&msg_uuid) {
+            self.latest_pending_by_subject.remove(&subject_id);
+        }
         if let Some(q) = self.pending_by_subject.get_mut(&subject_id) {
             q.retain(|u| *u != msg_uuid);
             if q.is_empty() {
@@ -4069,5 +4201,110 @@ mod tests {
         // Exactly at the bound is accepted.
         assert!(router.try_register_subject(1, "x".repeat(MAX_SUBJECT_LEN)));
         assert!(router.subject_name(1).is_some());
+    }
+
+    #[test]
+    fn conflation_replaces_pending_one_to_one_and_preserves_scheduled() {
+        let now = 1_760_000_000_000;
+        let mut router = ShardRouter::new(now);
+        router.set_conflation_patterns(&["md.tick.>".to_owned()]);
+        router.register_subject(1, "md.tick.gold".to_owned());
+        router.register_subject(2, "orders.normal".to_owned());
+        let mut out = Vec::new();
+
+        // Publish 10 immediate OneToOne messages on conflated subject with 0 subscribers:
+        // messages 2..=10 must conflate in-place, leaving ONLY message 10 pending!
+        let mut last_id = mk_uuid(1);
+        for i in 1..=10u16 {
+            let id = mk_uuid(i);
+            let res = router.publish(
+                1,
+                id,
+                DeliveryCategory::OneToOne,
+                FrameFlags::default(),
+                0,
+                SharedBuf::from_slice(format!("tick-{i}").as_bytes()),
+                now,
+                &mut out,
+            );
+            if i == 1 {
+                assert_eq!(res, PublishOutcome::DispatchedNow { delivered: 0 });
+            } else {
+                assert_eq!(
+                    res,
+                    PublishOutcome::Conflated {
+                        replaced_uuid: last_id
+                    }
+                );
+            }
+            last_id = id;
+        }
+        assert_eq!(router.pending_count_for_subject(1), 1);
+
+        // Scheduled message on conflated subject must NOT overwrite the pending entry.
+        let sched_id = mk_uuid(99);
+        assert_eq!(
+            router.publish(
+                1,
+                sched_id,
+                DeliveryCategory::OneToOne,
+                FrameFlags::default(),
+                now + 5_000,
+                SharedBuf::from_slice(b"scheduled-tick"),
+                now,
+                &mut out,
+            ),
+            PublishOutcome::Scheduled
+        );
+
+        // Non-conflated subject keeps strict FIFO (all 3 messages pending).
+        for i in 20..23u16 {
+            router.publish(
+                2,
+                mk_uuid(i),
+                DeliveryCategory::OneToOne,
+                FrameFlags::default(),
+                0,
+                SharedBuf::from_slice(b"order"),
+                now,
+                &mut out,
+            );
+        }
+        assert_eq!(router.pending_count_for_subject(2), 3);
+
+        // Subscriber joins `md.tick.gold` -> receives ONLY tick-10!
+        out.clear();
+        router.add_subscription(sub_key(1), "md.tick.gold", 16, 65536, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].msg_uuid, last_id);
+        assert_eq!(out[0].payload.as_slice(), b"tick-10");
+    }
+
+    #[test]
+    fn conflation_broadcast_lvc_delivers_latest_to_new_subscriber() {
+        let now = 1_760_000_000_000;
+        let mut router = ShardRouter::new(now);
+        router.set_conflation_patterns(&["md.quote.*".to_owned()]);
+        router.register_subject(1, "md.quote.eurusd".to_owned());
+        let mut out = Vec::new();
+
+        for i in 1..=5u16 {
+            router.publish(
+                1,
+                mk_uuid(i),
+                DeliveryCategory::Broadcast,
+                FrameFlags::default(),
+                0,
+                SharedBuf::from_slice(format!("1.080{i}").as_bytes()),
+                now,
+                &mut out,
+            );
+        }
+        assert!(out.is_empty());
+
+        // New subscriber immediately receives the latest cached value (`1.0805`).
+        router.add_subscription(sub_key(7), "md.quote.*", 16, 65536, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].payload.as_slice(), b"1.0805");
     }
 }
