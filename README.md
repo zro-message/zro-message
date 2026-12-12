@@ -25,8 +25,9 @@
   - Per-consumer credit-based flow control backed by a bounded circular `SpillRing` on disk so slow consumers never stall healthy subscribers or exhaust broker memory.
   - Per-message `ACK`, `NACK` (immediate or delayed retry), configurable ACK timeout redelivery (`--ack-wait-ms`), and `TERM` → Declarative Dead-Letter Subjects (`dlq.<subject>`).
 
-- **Security, Observability & Edge Gateways**
+- **Security, Observability, Management UI & Edge Gateways**
   - **TLS 1.3 (`rustls`)**, constant-time bearer authentication with brute-force rate limiting, wildcard RBAC with pattern subsumption, global multi-tenant token-bucket quotas, and optional HMAC-SHA256 peer authentication (`--raft-secret`) on the Raft port.
+  - Built-in password-protected **Web Management Console** (`--ui-listen 0.0.0.0:15672`) for live metrics, registered subjects, cluster topology, and interactive publish/schedule/update/cancel operations.
   - Built-in zero-lock **Prometheus `/metrics`** and **`/healthz`** endpoints.
   - Integrated edge gateways for **NATS Text (`:4222`)** and **MQTT 3.1.1 (`:1883`)**.
 
@@ -47,15 +48,24 @@ cargo build --release -p zrod -p zroctl -p zro-bench
 
 ### 2. Run the Broker (`zrod`)
 
-**Single-node with local WAL, Prometheus metrics, and edge gateways:**
+**Single-node with local WAL, password-protected Web UI, Prometheus metrics, and edge gateways:**
 
 ```bash
+ZRO_UI_USER=admin ZRO_UI_PASSWORD="change-me" \
 ./target/release/zrod \
   --listen 127.0.0.1:7222 \
   --data-dir ./zro-data \
+  --ui-listen 127.0.0.1:15672 \
   --metrics-listen 127.0.0.1:9100 \
   --nats-listen 127.0.0.1:4222 \
   --mqtt-listen 127.0.0.1:1883
+```
+
+**Run with Docker Compose:**
+
+```bash
+ZRO_UI_USER=admin ZRO_UI_PASSWORD="your-strong-password" docker compose up -d --build
+# Open Web Management Console at http://localhost:15672
 ```
 
 **With authentication and TLS 1.3:**

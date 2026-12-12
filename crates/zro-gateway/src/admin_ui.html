@@ -1,0 +1,903 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>ZRO — Message Broker Console</title>
+<link rel="icon" type="image/png" href="/assets/zro.png">
+<style>
+  /* Design: utilitarian ops console. Neutral flat surfaces, one accent,
+     status color only on status. No gradients, no glows, no decoration. */
+  :root {
+    --bg: #111213;
+    --bg-deep: #0b0c0d;
+    --panel: #17181a;
+    --panel-alt: #1e2022;
+    --border: #27292d;
+    --border-bright: #3a3d43;
+    --text: #e4e6e9;
+    --muted: #969ba3;
+    --accent: #4493f8;
+    --accent-text: #6cabff;
+    --ok: #57ab5a;
+    --warn: #c28e2c;
+    --err: #e5534b;
+    --input: #0e0f10;
+    --radius: 6px;
+    --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    --font-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Icons: single outline family, inline sprite, muted by default */
+  .sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+  .ic {
+    width: 15px; height: 15px; flex: none;
+    stroke: currentColor; fill: none;
+    stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round;
+  }
+
+  /* Header */
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+    padding: 10px 20px; background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand img { width: 32px; height: 32px; border-radius: 6px; }
+  .brand-title { font-weight: 650; font-size: 15px; line-height: 1.2; color: var(--text); }
+  .brand-sub { font-size: 11px; color: var(--muted); }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; padding: 3px 10px; border-radius: var(--radius);
+    border: 1px solid var(--border); color: var(--muted); font-weight: 500;
+  }
+  .badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+  .badge.unhealthy::before { background: var(--err); }
+
+  /* Tabs */
+  nav.tabs {
+    display: flex; gap: 2px; padding: 0 14px; background: var(--panel);
+    border-bottom: 1px solid var(--border); overflow-x: auto;
+  }
+  nav.tabs button {
+    display: inline-flex; align-items: center; gap: 7px;
+    background: transparent; color: var(--muted); border: none; border-bottom: 2px solid transparent;
+    border-radius: 0; padding: 11px 13px; font-weight: 500; font-size: 13px; font-family: inherit; cursor: pointer;
+    white-space: nowrap; transition: color .12s, border-color .12s;
+  }
+  nav.tabs button .ic { width: 14px; height: 14px; }
+  nav.tabs button:hover { color: var(--text); }
+  nav.tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
+  .tab-count {
+    font-size: 12px; margin-left: 2px; padding: 0 6px; border-radius: 4px;
+    background: var(--panel-alt); color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .tab-count.orange { color: var(--muted); }
+
+  /* Layout */
+  main { max-width: 1280px; margin: 20px auto; padding: 0 20px 56px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px;
+  }
+  .card h3 {
+    margin: 0 0 12px; font-size: 13px; color: var(--text); font-weight: 600;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .card h3 .h3-left { display: inline-flex; align-items: center; gap: 8px; }
+  .card h3 .h3-left .ic { color: var(--muted); width: 14px; height: 14px; }
+
+  .stat {
+    background: var(--panel);
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px;
+  }
+  .stat-label {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 12px; color: var(--muted);
+  }
+  .stat-label .ic { width: 13px; height: 13px; }
+  .stat-val { font-size: 21px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; line-height: 1.2; }
+
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }
+
+  /* Forms */
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; font-weight: 500; }
+  input, select, textarea {
+    width: 100%; background: var(--input); color: var(--text); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 7px 10px; font-size: 13px; font-family: inherit;
+    transition: border-color .12s;
+  }
+  input::placeholder, textarea::placeholder { color: rgba(150, 155, 163, 0.5); }
+  select { cursor: pointer; }
+  input:focus, select:focus, textarea:focus {
+    outline: none; border-color: var(--accent);
+  }
+  textarea { min-height: 72px; resize: vertical; font-family: var(--font-mono); font-size: 12px; }
+  .row { display: flex; gap: 10px; }
+  .row > * { flex: 1; }
+  .field { position: relative; }
+  .field .ic {
+    position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+    color: var(--muted); pointer-events: none;
+  }
+  .field input { padding-left: 32px; }
+
+  /* Buttons: flat, solid */
+  button {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    cursor: pointer; background: var(--accent);
+    color: #fff; font-weight: 550; font-family: inherit; border: none; border-radius: var(--radius);
+    padding: 7px 13px; font-size: 13px;
+    transition: background .12s;
+  }
+  button .ic { width: 13px; height: 13px; }
+  button:hover { background: #559dfa; }
+  button:active { background: #3d86ea; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible,
+  nav.tabs button:focus-visible, tr.clickable:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px;
+  }
+  button.secondary { background: transparent; color: var(--text); border: 1px solid var(--border-bright); }
+  button.secondary:hover { background: var(--panel-alt); }
+  button.secondary:active { background: var(--panel); }
+  button.green { background: #2e7d41; color: #fff; }
+  button.green:hover { background: #358a4a; }
+  button.orange { background: #9a7524; color: #fff; }
+  button.orange:hover { background: #a8812c; }
+  button.danger { background: #b6423c; color: #fff; }
+  button.danger:hover { background: #c24a44; }
+  button.sm { padding: 3px 9px; font-size: 12px; border-radius: 5px; gap: 5px; }
+  button.sm .ic { width: 12px; height: 12px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; border-radius: var(--radius); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); }
+  th {
+    color: var(--muted); font-weight: 550; font-size: 12px; white-space: nowrap;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr { transition: background .1s; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover { background: var(--panel-alt); }
+  tr.selected { background: var(--panel-alt); box-shadow: inset 2px 0 0 var(--accent); }
+  .subj-name { color: var(--text); display: inline-flex; align-items: center; gap: 6px; }
+  .subj-name .ic { width: 12px; height: 12px; color: var(--muted); }
+  td.empty { text-align: center; padding: 28px 14px; color: var(--muted); }
+  td.empty .empty-inner { display: inline-flex; flex-direction: column; align-items: center; gap: 8px; }
+
+  .mono { font-family: var(--font-mono); font-size: 12px; }
+  .dim { color: var(--muted); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; font-weight: 450; padding: 1px 8px; border-radius: 4px;
+    border: 1px solid var(--border); color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+  .pill.pending::before { background: var(--accent); }
+  .pill.scheduled::before { background: var(--warn); }
+  .pill.in_flight::before { background: var(--ok); }
+
+  /* Output panels */
+  .out {
+    margin-top: 10px; padding: 10px 12px; background: var(--bg-deep); border: 1px solid var(--border);
+    border-radius: var(--radius); font-family: var(--font-mono); font-size: 12px;
+    white-space: pre-wrap; word-break: break-all; min-height: 36px; color: var(--muted);
+  }
+
+  /* Subject banner */
+  .subject-banner {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    padding: 10px 14px; margin-bottom: 14px; border-radius: var(--radius);
+    background: var(--panel); border: 1px solid var(--border);
+  }
+  .banner-left { display: inline-flex; align-items: center; gap: 9px; }
+  .banner-left > .ic { color: var(--muted); width: 14px; height: 14px; }
+
+  /* Login */
+  #login-wrap {
+    max-width: 380px; margin: 12vh auto; background: var(--panel);
+    border: 1px solid var(--border); border-radius: var(--radius); padding: 28px 26px;
+    text-align: center;
+  }
+  #login-wrap .logo { width: 64px; height: 64px; border-radius: 12px; margin-bottom: 12px; }
+  #login-wrap .login-head { margin-bottom: 18px; }
+  #login-wrap form { text-align: left; }
+  #login-wrap button[type="submit"] { width: 100%; padding: 9px; margin-top: 18px; font-size: 13px; }
+
+  .hidden { display: none !important; }
+  .err { color: var(--err); font-size: 13px; margin-top: 10px; display: flex; align-items: center; gap: 6px; justify-content: center; }
+  .err .ic { width: 13px; height: 13px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  /* Responsive */
+  @media (max-width: 900px) {
+    .cols { grid-template-columns: 1fr; }
+    .grid { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
+    header { padding: 9px 14px; }
+    nav.tabs { padding: 0 8px; }
+    main { padding: 0 12px 40px; }
+  }
+  @media (max-width: 560px) {
+    .stat-val { font-size: 19px; }
+    #login-wrap { margin: 6vh 12px; padding: 22px 16px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+
+<!-- Inline SVG icon sprite — single outline family, inherits currentColor -->
+<svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></symbol>
+    <symbol id="i-mail" viewBox="0 0 24 24"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4z"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+    <symbol id="i-log-in" viewBox="0 0 24 24"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" x2="3" y1="12" y2="12"/></symbol>
+    <symbol id="i-log-out" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></symbol>
+    <symbol id="i-check-check" viewBox="0 0 24 24"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></symbol>
+    <symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></symbol>
+    <symbol id="i-pen" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1 1 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></symbol>
+    <symbol id="i-network" viewBox="0 0 24 24"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></symbol>
+    <symbol id="i-hash" viewBox="0 0 24 24"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
+    <symbol id="i-filter" viewBox="0 0 24 24"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></symbol>
+    <symbol id="i-archive-x" viewBox="0 0 24 24"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="m9.5 12 5 5"/><path d="m14.5 12-5 5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="i-x-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></symbol>
+    <symbol id="i-server" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+  </defs>
+</svg>
+
+<!-- LOGIN VIEW -->
+<div id="login-wrap">
+  <img class="logo" src="/assets/zro.png" alt="ZRO Message Broker">
+  <div class="login-head">
+    <div class="brand-title" style="font-size:17px;">ZRO Message Broker</div>
+    <div class="muted">MESSAGE BROKER CONSOLE</div>
+  </div>
+  <form id="login-form">
+    <label for="u">Username</label>
+    <div class="field">
+      <svg class="ic" aria-hidden="true"><use href="#i-user"/></svg>
+      <input id="u" name="username" value="admin" autocomplete="username" required>
+    </div>
+    <label for="p">Password</label>
+    <div class="field">
+      <svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg>
+      <input id="p" name="password" type="password" autocomplete="current-password" required>
+    </div>
+    <button type="submit"><svg class="ic" aria-hidden="true"><use href="#i-log-in"/></svg>Sign in</button>
+    <div id="login-err" class="err"></div>
+  </form>
+</div>
+
+<!-- MAIN CONSOLE -->
+<div id="app" class="hidden">
+  <header>
+    <div class="brand">
+      <img src="/assets/zro.png" alt="ZRO">
+      <div>
+        <div class="brand-title">ZRO Message Broker</div>
+        <div class="brand-sub">Management console</div>
+      </div>
+      <span id="health-badge" class="badge">Healthy</span>
+      <span id="meta-info" class="muted"></span>
+    </div>
+    <div class="actions">
+      <button class="secondary sm" onclick="doPing()"><svg class="ic" aria-hidden="true"><use href="#i-activity"/></svg>Ping</button>
+      <span id="ping-out" class="mono muted"></span>
+      <button class="secondary sm" onclick="logout()"><svg class="ic" aria-hidden="true"><use href="#i-log-out"/></svg>Sign out</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button id="tab-overview" class="active" onclick="switchTab('overview')"><svg class="ic" aria-hidden="true"><use href="#i-gauge"/></svg>Overview <span id="tc-subjs" class="tab-count">0</span></button>
+    <button id="tab-messages" onclick="switchTab('messages')"><svg class="ic" aria-hidden="true"><use href="#i-mail"/></svg>Messages <span id="tc-msgs" class="tab-count">0</span></button>
+    <button id="tab-ack" onclick="switchTab('ack')"><svg class="ic" aria-hidden="true"><use href="#i-inbox"/></svg>Consume &amp; ACK <span id="tc-held" class="tab-count orange">0</span></button>
+    <button id="tab-publish" onclick="switchTab('publish')"><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg>Publish</button>
+  </nav>
+
+  <main>
+    <!-- Active Subject Context Banner (shown when user drills into a subject) -->
+    <div id="subj-banner" class="subject-banner hidden">
+      <div class="banner-left">
+        <svg class="ic" aria-hidden="true"><use href="#i-filter"/></svg>
+        <span class="muted">Filter:</span>
+        <strong id="banner-subj" class="mono" style="color:var(--accent-text);font-size:13px;"></strong>
+      </div>
+      <div class="actions">
+        <button class="secondary sm" onclick="switchTab('messages')"><svg class="ic" aria-hidden="true"><use href="#i-mail"/></svg>Inspect</button>
+        <button class="orange sm" onclick="switchTab('ack')"><svg class="ic" aria-hidden="true"><use href="#i-inbox"/></svg>Consume &amp; ACK</button>
+        <button class="secondary sm" onclick="switchTab('publish')"><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg>Publish here</button>
+        <button class="secondary sm" onclick="clearSubjectFilter()"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>Clear</button>
+      </div>
+    </div>
+
+    <!-- TAB 1: OVERVIEW & SUBJECTS -->
+    <section id="view-overview">
+      <div class="grid">
+        <div class="stat">
+          <div class="stat-label"><svg class="ic" aria-hidden="true"><use href="#i-plug"/></svg>Active connections</div>
+          <div class="stat-val" id="s-conns">0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label"><svg class="ic" aria-hidden="true"><use href="#i-zap"/></svg>Messages published</div>
+          <div class="stat-val" id="s-pub">0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label"><svg class="ic" aria-hidden="true"><use href="#i-check-check"/></svg>Messages delivered</div>
+          <div class="stat-val" id="s-del">0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label"><svg class="ic" aria-hidden="true"><use href="#i-ban"/></svg>Cancelled / updated</div>
+          <div class="stat-val" id="s-cu">0 / 0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label"><svg class="ic" aria-hidden="true"><use href="#i-drive"/></svg>WAL group commits</div>
+          <div class="stat-val" id="s-wal">0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label"><svg class="ic" aria-hidden="true"><use href="#i-shield"/></svg>Mesh drops</div>
+          <div class="stat-val" id="s-drops">0</div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:14px;">
+        <h3>
+          <span class="h3-left"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg>Subjects (<span id="subj-count">0</span>)</span>
+          <span class="muted" style="font-weight:400;">Click a subject to inspect, consume, ACK, or publish</span>
+        </h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Subject</th>
+                <th>Pending</th>
+                <th>Scheduled</th>
+                <th>In-flight</th>
+                <th>Total</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="subj-rows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span class="h3-left"><svg class="ic" aria-hidden="true"><use href="#i-network"/></svg>Cluster topology</span>
+          <span id="cluster-info" class="muted" style="font-weight:400;"></span>
+        </h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Node ID</th><th>Client address</th></tr></thead>
+            <tbody id="node-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: MESSAGE INSPECTOR -->
+    <section id="view-messages" class="hidden">
+      <div class="card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+          <h3 style="margin:0;"><span class="h3-left"><svg class="ic" aria-hidden="true"><use href="#i-mail"/></svg>Messages (<span id="msg-count">0</span>)</span></h3>
+          <div class="actions">
+            <input id="msg-filter" placeholder="Subject or wildcard (e.g. orders.*)" style="width:240px;" onkeydown="if(event.key==='Enter')refreshMessages()">
+            <button class="secondary sm" onclick="refreshMessages()"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>UUIDv7</th>
+                <th>Subject</th>
+                <th>State</th>
+                <th>Category</th>
+                <th>Deliver at</th>
+                <th>Size</th>
+                <th>Payload</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="msg-rows"></tbody>
+          </table>
+        </div>
+        <div id="msg-reader" class="out hidden" style="margin-top:12px;"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: GET MESSAGES & MANUAL ACK / NACK / DLQ -->
+    <section id="view-ack" class="hidden">
+      <div class="cols">
+        <div class="card">
+          <h3><span class="h3-left"><svg class="ic" aria-hidden="true"><use href="#i-inbox"/></svg>Get messages (consume)</span></h3>
+          <label>Subject or wildcard pattern</label>
+          <input id="con-pat" placeholder="e.g. demo.events or orders.*" value="demo.events">
+          <div class="row">
+            <div>
+              <label>Messages count</label>
+              <input id="con-cnt" type="number" min="1" max="50" value="10">
+            </div>
+            <div>
+              <label>Ack mode</label>
+              <select id="con-mode">
+                <option value="manual">Manual ACK (hold in-flight)</option>
+                <option value="ack">Auto ACK (consume &amp; remove)</option>
+                <option value="nack_requeue">NACK requeue (peek)</option>
+              </select>
+            </div>
+          </div>
+          <div style="margin-top:14px;display:flex;gap:10px;align-items:center;">
+            <button class="orange" onclick="doConsume()"><svg class="ic" aria-hidden="true"><use href="#i-inbox"/></svg>Get messages</button>
+            <button class="secondary" onclick="refreshHeld()"><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh held</button>
+          </div>
+          <div id="con-out" class="out">Pick a subject and click "Get messages" to pull messages and ACK/NACK them.</div>
+        </div>
+
+        <div class="card">
+          <h3>
+            <span class="h3-left"><svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg>In-flight awaiting ACK (<span id="held-count">0</span>)</span>
+            <button class="green sm" onclick="doAckAll()"><svg class="ic" aria-hidden="true"><use href="#i-check-check"/></svg>ACK all</button>
+          </h3>
+          <div class="muted" style="margin-bottom:8px;">
+            Session pattern: <span id="held-pat" class="mono" style="color:var(--accent-text);">none</span>
+            &nbsp;·&nbsp; NACK retry delay (ms):
+            <input id="nack-delay" type="number" min="0" value="0" style="width:90px;display:inline-block;padding:3px 6px;margin-left:4px;">
+          </div>
+          <div class="table-wrap" style="max-height:360px;overflow-y:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>UUIDv7</th>
+                  <th>Subject</th>
+                  <th>Payload</th>
+                  <th>ACK / NACK / DLQ</th>
+                </tr>
+              </thead>
+              <tbody id="held-rows"></tbody>
+            </table>
+          </div>
+          <div id="ack-out" class="out">Ready.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: PUBLISH / SCHEDULE / UPDATE / CANCEL -->
+    <section id="view-publish" class="hidden">
+      <div class="cols">
+        <div class="card">
+          <h3><span class="h3-left"><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg>Publish message</span></h3>
+          <label>Subject</label>
+          <input id="pub-subj" placeholder="e.g. orders.created" value="demo.events">
+          <div class="row">
+            <div>
+              <label>Category</label>
+              <select id="pub-cat">
+                <option value="one_to_one">1-to-1 (competing)</option>
+                <option value="broadcast">Broadcast (fan-out)</option>
+                <option value="max_consumers">MaxConsumers (N)</option>
+              </select>
+            </div>
+            <div>
+              <label>Max consumers (N)</label>
+              <input id="pub-maxc" type="number" min="2" value="3">
+            </div>
+            <div>
+              <label>Durability tier</label>
+              <select id="pub-tier">
+                <option value="wal">Tier 1: local WAL</option>
+                <option value="ephemeral">Tier 0: ephemeral</option>
+                <option value="quorum">Tier 2: quorum RF=3</option>
+              </select>
+            </div>
+          </div>
+          <label>Schedule delivery date/time (blank or &le; now = immediate)</label>
+          <input id="pub-dt" type="datetime-local">
+          <label>Payload</label>
+          <textarea id="pub-body">{"hello":"zromessage"}</textarea>
+          <div style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+            <button onclick="doPublish()"><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg>Publish</button>
+            <span class="muted">UUIDv7 generated client-side, copied to Update/Cancel.</span>
+          </div>
+          <div id="pub-out" class="out">Ready.</div>
+        </div>
+
+        <div class="card">
+          <h3><span class="h3-left"><svg class="ic" aria-hidden="true"><use href="#i-pen"/></svg>Update or cancel by UUIDv7</span></h3>
+          <label>Subject</label>
+          <input id="mut-subj" placeholder="e.g. orders.created" value="demo.events">
+          <label>Message UUIDv7</label>
+          <input id="mut-uuid" class="mono" placeholder="019...">
+          <label>New delivery date/time (optional)</label>
+          <input id="mut-dt" type="datetime-local">
+          <label>New payload (optional)</label>
+          <textarea id="mut-body" placeholder="Leave blank to keep existing payload"></textarea>
+          <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap;">
+            <button onclick="doUpdate(false)"><svg class="ic" aria-hidden="true"><use href="#i-pen"/></svg>Update</button>
+            <button class="orange" onclick="doUpdate(true)"><svg class="ic" aria-hidden="true"><use href="#i-arrow-right"/></svg>Deliver now</button>
+            <button class="danger" onclick="doCancel()"><svg class="ic" aria-hidden="true"><use href="#i-x-circle"/></svg>Cancel message</button>
+          </div>
+          <div id="mut-out" class="out">Ready.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+let pollTimer = null;
+let currentTab = 'overview';
+let selectedSubject = '';
+let lastMessages = [];
+let lastHeld = [];
+
+function ic(name) {
+  return `<svg class="ic" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+}
+
+function emptyRow(cols, icon, text) {
+  return `<tr><td colspan="${cols}" class="empty"><span class="empty-inner">${ic(icon)}<span>${text}</span></span></td></tr>`;
+}
+
+function dtToEpochMs(id) {
+  const v = document.getElementById(id).value;
+  if (!v) return 0;
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
+}
+
+function fmtUptime(secs) {
+  const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600),
+        m = Math.floor((secs % 3600) / 60), s = secs % 60;
+  if (d) return `${d}d ${h}h`;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function switchTab(name) {
+  currentTab = name;
+  for (const t of ['overview', 'messages', 'ack', 'publish']) {
+    document.getElementById('tab-' + t).classList.toggle('active', t === name);
+    document.getElementById('view-' + t).classList.toggle('hidden', t !== name);
+  }
+  if (name === 'messages') refreshMessages();
+  if (name === 'ack') refreshHeld();
+}
+
+function openSubject(name, targetTab = 'messages') {
+  selectedSubject = name;
+  document.getElementById('banner-subj').textContent = name;
+  document.getElementById('subj-banner').classList.remove('hidden');
+  document.getElementById('msg-filter').value = name;
+  document.getElementById('con-pat').value = name;
+  document.getElementById('pub-subj').value = name;
+  document.getElementById('mut-subj').value = name;
+  switchTab(targetTab);
+  refreshMessages();
+}
+
+function clearSubjectFilter() {
+  selectedSubject = '';
+  document.getElementById('subj-banner').classList.add('hidden');
+  document.getElementById('msg-filter').value = '';
+  refreshMessages();
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts
+  });
+  if (res.status === 401) { showLogin(); throw new Error('Unauthorized'); }
+  const text = await res.text();
+  try { return { ok: res.ok, status: res.status, data: JSON.parse(text) }; }
+  catch { return { ok: res.ok, status: res.status, data: text }; }
+}
+
+function showLogin() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  document.getElementById('app').classList.add('hidden');
+  document.getElementById('login-wrap').classList.remove('hidden');
+}
+
+function showApp() {
+  document.getElementById('login-wrap').classList.add('hidden');
+  document.getElementById('app').classList.remove('hidden');
+  refreshAll();
+  if (!pollTimer) pollTimer = setInterval(refreshAll, 2000);
+}
+
+function refreshAll() {
+  refreshOverview();
+  refreshMessages();
+  refreshHeld();
+}
+
+document.getElementById('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('login-err');
+  errEl.innerHTML = '';
+  const username = document.getElementById('u').value;
+  const password = document.getElementById('p').value;
+  const res = await fetch('/api/login', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password })
+  });
+  if (res.ok) { document.getElementById('p').value = ''; showApp(); }
+  else {
+    const txt = await res.text();
+    const msg = res.status === 429
+      ? 'Too many failed attempts. Please wait.' : (txt || 'Invalid username or password.');
+    errEl.innerHTML = `${ic('alert')}<span>${esc(msg)}</span>`;
+  }
+});
+
+async function logout() {
+  await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' });
+  showLogin();
+}
+
+async function refreshOverview() {
+  try {
+    const { ok, data } = await api('/api/overview');
+    if (!ok) return;
+    const badge = document.getElementById('health-badge');
+    badge.textContent = data.healthy ? 'Healthy' : 'Unhealthy';
+    badge.className = data.healthy ? 'badge' : 'badge unhealthy';
+    document.getElementById('meta-info').textContent =
+      `${data.backend} · ${data.shards} shard(s) · up ${fmtUptime(data.uptime_secs)}`;
+    const m = data.metrics;
+    document.getElementById('s-conns').textContent = m.active_conns;
+    document.getElementById('s-pub').textContent = m.msgs_published.toLocaleString();
+    document.getElementById('s-del').textContent = m.msgs_delivered.toLocaleString();
+    document.getElementById('s-cu').textContent = `${m.msgs_cancelled} / ${m.msgs_updated}`;
+    document.getElementById('s-wal').textContent = m.wal_group_commits.toLocaleString();
+    document.getElementById('s-drops').textContent = m.mesh_overflow_dropped;
+
+    const subjs = data.subjects || [];
+    document.getElementById('subj-count').textContent = subjs.length;
+    document.getElementById('tc-subjs').textContent = subjs.length;
+    const sbody = document.getElementById('subj-rows');
+    sbody.innerHTML = subjs.length === 0
+      ? emptyRow(7, 'layers', 'No subjects registered yet. Publish a message to create one.')
+      : subjs.map(s => `<tr class="clickable ${selectedSubject === s.name ? 'selected' : ''}" onclick="openSubject('${escJs(s.name)}','messages')">
+          <td class="mono dim">${s.id}</td>
+          <td class="mono"><span class="subj-name">${ic('hash')}${esc(s.name)}</span></td>
+          <td><span class="pill pending">${s.pending}</span></td>
+          <td><span class="pill scheduled">${s.scheduled}</span></td>
+          <td><span class="pill in_flight">${s.in_flight}</span></td>
+          <td class="mono">${s.total}</td>
+          <td style="white-space:nowrap;" onclick="event.stopPropagation()">
+            <button class="secondary sm" onclick="openSubject('${escJs(s.name)}','messages')">${ic('mail')}Messages</button>
+            <button class="orange sm" onclick="openSubject('${escJs(s.name)}','ack')">${ic('inbox')}Get / ACK</button>
+            <button class="secondary sm" onclick="openSubject('${escJs(s.name)}','publish')">${ic('send')}Publish</button>
+          </td>
+        </tr>`).join('');
+
+    const c = data.cluster;
+    document.getElementById('cluster-info').textContent = c
+      ? `Node #${c.self_node_id} · ${c.num_partitions} partition(s) · ${c.nodes.length} node(s)`
+      : 'Standalone mode';
+    const nbody = document.getElementById('node-rows');
+    nbody.innerHTML = c && c.nodes.length
+      ? c.nodes.map(n => `<tr><td class="mono">${n.node_id}</td><td class="mono">${esc(n.client_addr)}</td></tr>`).join('')
+      : emptyRow(2, 'server', 'Single node');
+  } catch {}
+}
+
+async function refreshMessages() {
+  try {
+    const f = document.getElementById('msg-filter').value.trim();
+    const qs = f ? `?subject=${encodeURIComponent(f)}&limit=100` : '?limit=100';
+    const { ok, data } = await api('/api/messages' + qs);
+    if (!ok) return;
+    lastMessages = data.messages || [];
+    document.getElementById('msg-count').textContent = lastMessages.length;
+    document.getElementById('tc-msgs').textContent = lastMessages.length;
+    const tbody = document.getElementById('msg-rows');
+    if (lastMessages.length === 0) {
+      tbody.innerHTML = emptyRow(8, 'mail', 'No queued, scheduled, or in-flight messages.');
+      return;
+    }
+    tbody.innerHTML = lastMessages.map((m, idx) => {
+      const dt = m.deliver_at_ms > 0 ? new Date(m.deliver_at_ms).toLocaleString() : 'Immediate';
+      const preview = m.payload.length > 44 ? m.payload.slice(0, 44) + '…' : m.payload;
+      return `<tr>
+        <td class="mono dim">${esc(m.msg_uuid)}</td>
+        <td class="mono"><span class="subj-name">${ic('hash')}${esc(m.subject)}</span></td>
+        <td><span class="pill ${esc(m.state)}">${esc(m.state)}</span></td>
+        <td>${esc(m.category)}</td>
+        <td class="mono">${esc(dt)}</td>
+        <td class="mono">${m.payload_len} B</td>
+        <td class="mono dim" title="${esc(m.payload)}">${esc(preview)}</td>
+        <td style="white-space:nowrap;">
+          <button class="secondary sm" onclick="readMsg(${idx})">${ic('eye')}Read</button>
+          <button class="secondary sm" onclick="selectMsg(${idx})">${ic('pen')}Edit/Cancel</button>
+        </td>
+      </tr>`;
+    }).join('');
+  } catch {}
+}
+
+function readMsg(idx) {
+  const m = lastMessages[idx];
+  if (!m) return;
+  const el = document.getElementById('msg-reader');
+  el.classList.remove('hidden');
+  el.textContent =
+    `UUIDv7   : ${m.msg_uuid}\nSubject  : ${m.subject} (id=${m.subject_id})\nState    : ${m.state} | Category: ${m.category} | Size: ${m.payload_len} B\nDeliverAt: ${m.deliver_at_ms > 0 ? new Date(m.deliver_at_ms).toISOString() : 'Immediate'}\n\nPayload:\n${m.payload}`;
+}
+
+function selectMsg(idx) {
+  const m = lastMessages[idx];
+  if (!m) return;
+  document.getElementById('mut-subj').value = m.subject;
+  document.getElementById('mut-uuid').value = m.msg_uuid;
+  if (!m.is_binary) document.getElementById('mut-body').value = m.payload;
+  switchTab('publish');
+}
+
+async function doConsume() {
+  const pattern = document.getElementById('con-pat').value.trim();
+  const count = parseInt(document.getElementById('con-cnt').value || '10', 10);
+  const ack_mode = document.getElementById('con-mode').value;
+  const { data } = await api('/api/consume', {
+    method: 'POST',
+    body: JSON.stringify({ pattern, count, ack_mode })
+  });
+  document.getElementById('con-out').textContent = JSON.stringify(data, null, 2);
+  refreshAll();
+}
+
+async function refreshHeld() {
+  try {
+    const { ok, data } = await api('/api/held');
+    if (!ok) return;
+    lastHeld = data.messages || [];
+    document.getElementById('held-count').textContent = lastHeld.length;
+    document.getElementById('tc-held').textContent = lastHeld.length;
+    document.getElementById('held-pat').textContent = data.pattern || 'none';
+    const tbody = document.getElementById('held-rows');
+    if (lastHeld.length === 0) {
+      tbody.innerHTML = emptyRow(4, 'inbox', 'No messages currently held in-flight by UI consumer.');
+      return;
+    }
+    tbody.innerHTML = lastHeld.map(m => {
+      const preview = m.payload.length > 36 ? m.payload.slice(0, 36) + '…' : m.payload;
+      return `<tr>
+        <td class="mono dim">${esc(m.msg_uuid)}</td>
+        <td class="mono"><span class="subj-name">${ic('hash')}${esc(m.subject)}</span></td>
+        <td class="mono dim" title="${esc(m.payload)}">${esc(preview)}</td>
+        <td style="white-space:nowrap;">
+          <button class="green sm" onclick="doAck('${escJs(m.msg_uuid)}','ack')">${ic('check')}ACK</button>
+          <button class="orange sm" onclick="doAck('${escJs(m.msg_uuid)}','nack')">${ic('undo')}NACK</button>
+          <button class="danger sm" onclick="doAck('${escJs(m.msg_uuid)}','term')">${ic('archive-x')}DLQ</button>
+        </td>
+      </tr>`;
+    }).join('');
+  } catch {}
+}
+
+async function doAck(uuid, action) {
+  const retry_delay_ms = parseInt(document.getElementById('nack-delay').value || '0', 10);
+  const { data } = await api('/api/ack', {
+    method: 'POST',
+    body: JSON.stringify({ msg_uuid: uuid, action, retry_delay_ms })
+  });
+  document.getElementById('ack-out').textContent = JSON.stringify(data, null, 2);
+  refreshAll();
+}
+
+async function doAckAll() {
+  const { data } = await api('/api/ack', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'ack_all' })
+  });
+  document.getElementById('ack-out').textContent = JSON.stringify(data, null, 2);
+  refreshAll();
+}
+
+async function doPing() {
+  try {
+    const { data } = await api('/api/ping', { method: 'POST', body: '{}' });
+    document.getElementById('ping-out').textContent = data.rtt_us !== undefined
+      ? `RTT ${data.rtt_us} µs` : JSON.stringify(data);
+  } catch {}
+}
+
+async function doPublish() {
+  const subject = document.getElementById('pub-subj').value.trim();
+  const category = document.getElementById('pub-cat').value;
+  const max_consumers = parseInt(document.getElementById('pub-maxc').value || '3', 10);
+  const tier = document.getElementById('pub-tier').value;
+  const deliver_at_ms = dtToEpochMs('pub-dt');
+  const payload = document.getElementById('pub-body').value;
+  const { data } = await api('/api/publish', {
+    method: 'POST',
+    body: JSON.stringify({ subject, category, max_consumers, tier, deliver_at_ms, payload, crc: true })
+  });
+  document.getElementById('pub-out').textContent = JSON.stringify(data, null, 2);
+  if (data && data.msg_uuid) {
+    document.getElementById('mut-subj').value = subject;
+    document.getElementById('mut-uuid').value = data.msg_uuid;
+  }
+  refreshAll();
+}
+
+async function doCancel() {
+  const subject = document.getElementById('mut-subj').value.trim();
+  const msg_uuid = document.getElementById('mut-uuid').value.trim();
+  const { data } = await api('/api/cancel', {
+    method: 'POST',
+    body: JSON.stringify({ subject, msg_uuid })
+  });
+  document.getElementById('mut-out').textContent = JSON.stringify(data, null, 2);
+  refreshAll();
+}
+
+async function doUpdate(immediate) {
+  const subject = document.getElementById('mut-subj').value.trim();
+  const msg_uuid = document.getElementById('mut-uuid').value.trim();
+  const deliver_at_ms = immediate ? 0 : dtToEpochMs('mut-dt');
+  const payload = document.getElementById('mut-body').value;
+  const body = { subject, msg_uuid, immediate };
+  if (!immediate && deliver_at_ms > 0) body.deliver_at_ms = deliver_at_ms;
+  if (payload.length > 0) body.payload = payload;
+  const { data } = await api('/api/update', { method: 'POST', body: JSON.stringify(body) });
+  document.getElementById('mut-out').textContent = JSON.stringify(data, null, 2);
+  refreshAll();
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function escJs(s) {
+  return String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+fetch('/api/overview', { credentials: 'same-origin' }).then(r => {
+  if (r.ok) showApp(); else showLogin();
+}).catch(() => showLogin());
+</script>
+</body>
+</html>

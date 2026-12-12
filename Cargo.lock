@@ -1181,6 +1181,7 @@ dependencies = [
  "rustc-hash",
  "zro-client",
  "zro-proto",
+ "zro-router",
  "zro-runtime",
  "zro-security",
  "zro-telemetry",

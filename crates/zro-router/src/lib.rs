@@ -21,7 +21,7 @@ pub use subject::{SubjectFilter, is_valid_subject_name, pattern_subsumes, subjec
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use zro_mem::SharedBuf;
 use zro_proto::{
     CancelAckInfo, CancelStatus, DeliveryCategory, DeliveryTier, FrameFlags, MAX_SUBJECT_LEN,
@@ -76,6 +76,22 @@ pub enum NackOutcome {
     MovedToDlq { dlq_subject_id: u32, retries: u16 },
     DroppedCancelled,
     NotFound,
+}
+
+/// Read-only snapshot of an active, scheduled, or in-flight message for admin inspection.
+#[derive(Debug, Clone)]
+pub struct MessageInspection {
+    pub msg_uuid: UuidV7,
+    pub subject_id: u32,
+    pub subject: String,
+    /// `"pending"`, `"scheduled"`, or `"in_flight"`.
+    pub state: &'static str,
+    pub category: DeliveryCategory,
+    pub deliver_at_ms: u64,
+    pub already_delivered: u32,
+    pub payload_len: usize,
+    /// Up to 4 KiB preview of the message payload.
+    pub payload: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -447,6 +463,94 @@ impl ShardRouter {
         }
         self.release_delivered_slots_for(|k| k == &key);
         self.redeliver_inflight_for(|k| k == key, now_ms, out)
+    }
+
+    /// Return a bounded read-only snapshot of currently active (`pending` / `scheduled`) and
+    /// unacknowledged `in_flight` messages for admin inspection (off hot-path).
+    pub fn inspect_messages(
+        &self,
+        subject_filter: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> Vec<MessageInspection> {
+        const MAX_PREVIEW_BYTES: usize = 4096;
+        let cap = limit.clamp(1, 500);
+        let filter = subject_filter.map(str::trim).filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        let mut seen = FxHashSet::default();
+
+        for (&msg_uuid, msg) in &self.msg_index {
+            if out.len() >= cap {
+                break;
+            }
+            let subj = self
+                .subjects
+                .get(msg.subject_id as usize)
+                .and_then(|o| o.as_deref())
+                .unwrap_or("");
+            if let Some(f) = filter
+                && subj != f
+                && !subject_matches(f, subj)
+            {
+                continue;
+            }
+            let state = if msg.deliver_at_ms > now_ms {
+                "scheduled"
+            } else {
+                "pending"
+            };
+            let slice = msg.payload.as_slice();
+            let preview_len = slice.len().min(MAX_PREVIEW_BYTES);
+            seen.insert(msg_uuid);
+            out.push(MessageInspection {
+                msg_uuid,
+                subject_id: msg.subject_id,
+                subject: subj.to_owned(),
+                state,
+                category: msg.category,
+                deliver_at_ms: msg.deliver_at_ms,
+                already_delivered: msg.already_delivered,
+                payload_len: slice.len(),
+                payload: slice[..preview_len].to_vec(),
+            });
+        }
+
+        for ((msg_uuid, _sub), inf) in &self.in_flight {
+            if out.len() >= cap {
+                break;
+            }
+            if inf.cancelled || seen.contains(msg_uuid) {
+                continue;
+            }
+            let subj = self
+                .subjects
+                .get(inf.subject_id as usize)
+                .and_then(|o| o.as_deref())
+                .unwrap_or("");
+            if let Some(f) = filter
+                && subj != f
+                && !subject_matches(f, subj)
+            {
+                continue;
+            }
+            let slice = inf.payload.as_slice();
+            let preview_len = slice.len().min(MAX_PREVIEW_BYTES);
+            seen.insert(*msg_uuid);
+            out.push(MessageInspection {
+                msg_uuid: *msg_uuid,
+                subject_id: inf.subject_id,
+                subject: subj.to_owned(),
+                state: "in_flight",
+                category: DeliveryCategory::OneToOne,
+                deliver_at_ms: inf.sent_at_ms,
+                already_delivered: 1,
+                payload_len: slice.len(),
+                payload: slice[..preview_len].to_vec(),
+            });
+        }
+
+        out.sort_unstable_by_key(|m| m.msg_uuid);
+        out
     }
 
     /// Remove all subscriptions for `(shard_id, conn_id)` and requeue any unacknowledged

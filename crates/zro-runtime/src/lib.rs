@@ -95,6 +95,10 @@ impl Default for BrokerConfig {
     }
 }
 
+/// Callback returning a read-only snapshot of active/scheduled/in-flight messages across shards.
+pub type MessagesProvider =
+    Arc<dyn Fn(Option<&str>, usize) -> Vec<zro_router::MessageInspection> + Send + Sync>;
+
 /// Runtime handle to a running multi-shard `zromessage` broker.
 /// Shuts down cleanly and joins all shard threads on [`shutdown`](Self::shutdown) or `Drop`.
 pub struct BrokerHandle {
@@ -102,6 +106,7 @@ pub struct BrokerHandle {
     backend_name: &'static str,
     shards: usize,
     cluster: Option<Arc<ClusterNode>>,
+    control: Arc<ControlPlane>,
     metrics: Arc<BrokerMetrics>,
     health: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
@@ -128,6 +133,51 @@ impl BrokerHandle {
 
     pub fn metrics(&self) -> Arc<BrokerMetrics> {
         Arc::clone(&self.metrics)
+    }
+
+    /// Return a read-only snapshot of all registered `(subject_id, subject_name)` pairs.
+    pub fn subjects_snapshot(&self) -> Vec<(u32, String)> {
+        self.control.subjects_snapshot()
+    }
+
+    /// Return a cloneable read-only subject-listing closure for admin/UI servers.
+    pub fn subjects_provider(&self) -> Arc<dyn Fn() -> Vec<(u32, String)> + Send + Sync> {
+        let ctrl = Arc::clone(&self.control);
+        Arc::new(move || ctrl.subjects_snapshot())
+    }
+
+    /// Return a cloneable read-only message-inspection closure for admin/UI servers.
+    pub fn messages_provider(&self) -> MessagesProvider {
+        let ctrl = Arc::clone(&self.control);
+        let wakers = Arc::clone(&self.wakers);
+        let num_shards = self.shards;
+        Arc::new(move |subject_filter, limit| {
+            let cap = limit.clamp(1, 500);
+            let (tx, rx) = mpsc::channel();
+            ctrl.publish_event(control::ControlEvent::InspectMessages {
+                subject_filter: subject_filter.map(str::to_owned),
+                limit: cap,
+                reply: tx,
+            });
+            for w in wakers.iter() {
+                w.force_wake();
+            }
+            let mut merged = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            for _ in 0..num_shards {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(rem) {
+                    Ok(mut chunk) => merged.append(&mut chunk),
+                    Err(_) => break,
+                }
+            }
+            merged.sort_unstable_by_key(|m| m.msg_uuid);
+            merged.truncate(cap);
+            merged
+        })
     }
 
     pub fn health_flag(&self) -> Arc<AtomicBool> {
@@ -707,6 +757,7 @@ impl BrokerServer {
             backend_name,
             shards: num_shards,
             cluster,
+            control,
             metrics,
             health,
             shutdown_flag,

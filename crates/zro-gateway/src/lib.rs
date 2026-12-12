@@ -7,9 +7,11 @@
 //!   `PUBLISH` QoS 0 & QoS 1 with `PUBACK`, `SUBSCRIBE`/`SUBACK`, `UNSUBSCRIBE`/`UNSUBACK`,
 //!   `DISCONNECT`), translating `/` + `+` + `#` topics to `zromessage` `.` + `*` + `>` subjects.
 
+mod admin_ui;
 mod mqtt;
 mod nats;
 
+pub use admin_ui::{AdminUiConfig, AdminUiServer};
 pub use mqtt::{
     MqttGateway, MqttGatewayConfig, mqtt_filter_to_zro, mqtt_filter_to_zro_patterns,
     mqtt_topic_to_zro, validate_mqtt_filter, zro_subject_to_mqtt,

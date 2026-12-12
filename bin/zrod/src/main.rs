@@ -1,5 +1,5 @@
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use clap::Parser;
 use zro_cluster::{ClusterConfig, ClusterPeer};
-use zro_gateway::{MqttGateway, MqttGatewayConfig, NatsGateway, NatsGatewayConfig};
+use zro_gateway::{
+    AdminUiConfig, AdminUiServer, MqttGateway, MqttGatewayConfig, NatsGateway, NatsGatewayConfig,
+};
 use zro_mem::{PAGE_SIZE, SlabClass, SlabPool};
 use zro_runtime::{BrokerConfig, BrokerServer, probe_io_uring};
 use zro_security::{SecurityPolicy, TlsGateway, build_server_config_from_pem};
@@ -81,6 +83,18 @@ struct Args {
     /// Optional Prometheus `/metrics` & `/healthz` HTTP listen address (e.g. 127.0.0.1:9100)
     #[arg(long)]
     metrics_listen: Option<SocketAddr>,
+
+    /// Optional password-protected Web Management UI HTTP listen address (e.g. 0.0.0.0:15672)
+    #[arg(long)]
+    ui_listen: Option<SocketAddr>,
+
+    /// Username for the Web Management UI (fallback env: ZRO_UI_USER, default: admin)
+    #[arg(long)]
+    ui_user: Option<String>,
+
+    /// Password for the Web Management UI (required when --ui-listen is set; fallback env: ZRO_UI_PASSWORD)
+    #[arg(long)]
+    ui_password: Option<String>,
 
     /// Optional NATS Text Protocol gateway listen address (e.g. 127.0.0.1:4222)
     #[arg(long)]
@@ -214,8 +228,20 @@ fn run() -> Result<(), String> {
         (None, None) => None,
     };
 
+    // Resolve secret flags with environment-variable fallbacks (for Docker / Kubernetes).
+    let auth_token = args.auth_token.or_else(|| {
+        std::env::var("ZRO_AUTH_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+    let raft_secret = args.raft_secret.or_else(|| {
+        std::env::var("ZRO_RAFT_SECRET")
+            .ok()
+            .filter(|s| !s.is_empty())
+    });
+
     // Validate security flags BEFORE booting.
-    let (security, gateway_auth_token) = match (args.security_config.as_ref(), args.auth_token) {
+    let (security, gateway_auth_token) = match (args.security_config.as_ref(), auth_token) {
         (Some(_), Some(_)) => {
             return Err("cannot specify both --security-config and --auth-token".into());
         }
@@ -233,6 +259,27 @@ fn run() -> Result<(), String> {
             (policy, Some(tok))
         }
         (None, None) => (SecurityPolicy::open(), None),
+    };
+
+    // Validate Web Management UI credentials BEFORE booting (fail-closed if password missing).
+    let ui_cfg_params = match args.ui_listen {
+        Some(addr) => {
+            let user = args
+                .ui_user
+                .or_else(|| std::env::var("ZRO_UI_USER").ok())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "admin".to_owned());
+            let pass = args
+                .ui_password
+                .or_else(|| std::env::var("ZRO_UI_PASSWORD").ok())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "--ui-password (or ZRO_UI_PASSWORD env) is required when --ui-listen is set"
+                        .to_owned()
+                })?;
+            Some((addr, user, pass))
+        }
+        None => None,
     };
 
     // Validate TLS flags and load cert/key BEFORE starting broker or gateways (`rt#28`).
@@ -275,17 +322,27 @@ fn run() -> Result<(), String> {
         max_retries: args.max_retries,
         ack_wait_ms: args.ack_wait_ms,
         cluster,
-        raft_secret: args.raft_secret,
+        raft_secret,
         raft_snapshot_threshold: args.raft_snapshot_threshold,
         security,
         ..BrokerConfig::default()
     })
     .map_err(|e| format!("failed to start zrod broker: {e}"))?;
 
-    let backend_addr = handle.local_addr();
+    let listen_bound = handle.local_addr();
+    // Normalize 0.0.0.0 / :: to loopback so in-process gateways & UI connect cleanly in Docker.
+    let backend_addr = if listen_bound.ip().is_unspecified() {
+        let lo = match listen_bound.ip() {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        SocketAddr::new(lo, listen_bound.port())
+    } else {
+        listen_bound
+    };
     println!(
         "Listening on {} ({}, {} shards).",
-        backend_addr,
+        listen_bound,
         handle.backend_name(),
         handle.shards()
     );
@@ -339,6 +396,33 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
+    let admin_ui = match ui_cfg_params {
+        Some((addr, username, password)) => {
+            let srv = AdminUiServer::start(AdminUiConfig {
+                listen_addr: addr,
+                backend_addr,
+                username: username.clone(),
+                password,
+                backend_auth_token: gateway_auth_token.clone(),
+                backend_name: handle.backend_name(),
+                shards: handle.shards(),
+                metrics: handle.metrics(),
+                health: handle.health_flag(),
+                subjects_provider: handle.subjects_provider(),
+                messages_provider: handle.messages_provider(),
+                max_connections: 64,
+            })
+            .map_err(|e| format!("failed to start Web Management UI on {addr}: {e}"))?;
+            println!(
+                "  Web Console UI  : http://{} (user: {})",
+                srv.local_addr(),
+                username
+            );
+            Some(srv)
+        }
+        None => None,
+    };
+
     println!("Press Ctrl+C to stop.");
     let mut unhealthy_halt = false;
     while !STOP_SIGNAL.load(Ordering::Relaxed) {
@@ -354,6 +438,7 @@ fn run() -> Result<(), String> {
     }
 
     println!("Shutting down zrod gracefully...");
+    drop(admin_ui);
     drop(tls_gw);
     drop(mqtt_gw);
     drop(nats_gw);

@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, mpsc};
 
 use rustc_hash::FxHashMap;
-use zro_router::SubscriberKey;
+use zro_router::{MessageInspection, SubscriberKey};
 use zro_storage::WalRecord;
 
 /// Replicated control-plane event applied lock-free by every shard's local [`ShardRouter`].
@@ -38,6 +38,12 @@ pub(crate) enum ControlEvent {
         partition_id: u16,
         last_included_index: u64,
         records: Vec<WalRecord>,
+    },
+    /// Cold-path read-only message inspection request from Admin UI.
+    InspectMessages {
+        subject_filter: Option<String>,
+        limit: usize,
+        reply: mpsc::Sender<Vec<MessageInspection>>,
     },
 }
 
@@ -183,5 +189,17 @@ impl ControlPlane {
             *slot = (*slot).max(*cursor);
         }
         inner.maybe_compact();
+    }
+
+    /// Return a sorted snapshot of all registered `(subject_id, subject_name)` pairs.
+    pub(crate) fn subjects_snapshot(&self) -> Vec<(u32, String)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(u32, String)> = inner
+            .subject_to_id
+            .iter()
+            .map(|(name, &id)| (id, name.clone()))
+            .collect();
+        out.sort_unstable_by_key(|(id, _)| *id);
+        out
     }
 }

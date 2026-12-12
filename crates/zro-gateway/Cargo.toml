@@ -10,9 +10,10 @@ description = "Edge protocol compatibility gateways (NATS Text & MQTT 3.1.1) for
 rustc-hash.workspace = true
 zro-client.workspace = true
 zro-proto = { workspace = true, features = ["uuidv7-gen"] }
+zro-router.workspace = true
+zro-security.workspace = true
+zro-telemetry.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
 zro-runtime.workspace = true
-zro-security.workspace = true
-zro-telemetry.workspace = true

@@ -609,6 +609,16 @@ impl ShardContext {
                         }
                     }
                 }
+                ControlEvent::InspectMessages {
+                    subject_filter,
+                    limit,
+                    reply,
+                } => {
+                    let items =
+                        self.router
+                            .inspect_messages(subject_filter.as_deref(), now_ms, limit);
+                    let _ = reply.send(items);
+                }
             }
         }
         self.stage_delivery_wal_records(local_writes);

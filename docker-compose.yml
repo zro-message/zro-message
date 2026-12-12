@@ -1,0 +1,38 @@
+services:
+  zromessage:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zromessage:latest
+    container_name: zromessage
+    restart: unless-stopped
+    environment:
+      ZRO_UI_USER: "${ZRO_UI_USER:-admin}"
+      ZRO_UI_PASSWORD: "${ZRO_UI_PASSWORD:-change-me-in-production}"
+      # Optional: enable bearer token authentication on native ZROv1 + gateways
+      # ZRO_AUTH_TOKEN: "super-secret-token"
+    command:
+      - "--listen"
+      - "0.0.0.0:7222"
+      - "--data-dir"
+      - "/var/lib/zro"
+      - "--metrics-listen"
+      - "0.0.0.0:9100"
+      - "--ui-listen"
+      - "0.0.0.0:15672"
+      - "--nats-listen"
+      - "0.0.0.0:4222"
+      - "--mqtt-listen"
+      - "0.0.0.0:1883"
+      - "--no-pin"
+    ports:
+      - "7222:7222"     # Native ZROv1
+      - "15672:15672"   # Password-protected Web Management UI
+      - "9100:9100"     # Prometheus /metrics & /healthz
+      - "4222:4222"     # NATS Text Gateway
+      - "1883:1883"     # MQTT 3.1.1 Gateway
+    volumes:
+      - zro-data:/var/lib/zro
+
+volumes:
+  zro-data:
