@@ -27,6 +27,8 @@ use zro_security::{AuthRateLimiter, AuthRateLimiterConfig};
 use zro_storage::StreamEntry;
 use zro_telemetry::BrokerMetrics;
 
+use crate::mirror::MirrorStats;
+
 const INDEX_HTML: &str = include_str!("admin_ui.html");
 const ZRO_ICON_PNG: &[u8] = include_bytes!("zro-icon.png");
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -49,6 +51,14 @@ pub type MessagesProvider =
 pub type ReplayProvider =
     Arc<dyn Fn(Option<&str>, u64, u64, usize) -> Vec<StreamEntry> + Send + Sync>;
 
+/// Optional live async geo-replication mirror status displayed in the Web Console.
+#[derive(Clone)]
+pub struct MirrorUiStatus {
+    pub target_addr: String,
+    pub patterns: Vec<String>,
+    pub stats: Arc<MirrorStats>,
+}
+
 /// Configuration for [`AdminUiServer`].
 pub struct AdminUiConfig {
     pub listen_addr: SocketAddr,
@@ -63,6 +73,7 @@ pub struct AdminUiConfig {
     pub subjects_provider: Arc<dyn Fn() -> Vec<(u32, String)> + Send + Sync>,
     pub messages_provider: MessagesProvider,
     pub replay_provider: ReplayProvider,
+    pub mirror_status: Option<MirrorUiStatus>,
     pub max_connections: usize,
 }
 
@@ -80,6 +91,7 @@ struct UiShared {
     subjects_provider: Arc<dyn Fn() -> Vec<(u32, String)> + Send + Sync>,
     messages_provider: MessagesProvider,
     replay_provider: ReplayProvider,
+    mirror_status: Option<MirrorUiStatus>,
     rate_limiter: AuthRateLimiter,
     consumer: Mutex<Option<UiConsumerSession>>,
     active_conns: AtomicUsize,
@@ -126,6 +138,7 @@ impl AdminUiServer {
             subjects_provider: cfg.subjects_provider,
             messages_provider: cfg.messages_provider,
             replay_provider: cfg.replay_provider,
+            mirror_status: cfg.mirror_status,
             rate_limiter: AuthRateLimiter::new(AuthRateLimiterConfig::default()),
             consumer: Mutex::new(None),
             active_conns: AtomicUsize::new(0),
@@ -492,13 +505,38 @@ fn handle_overview(stream: &mut TcpStream, state: &UiShared) {
         );
     }
 
+    let mirror_json = match &state.mirror_status {
+        Some(ms) => {
+            let pats = ms
+                .patterns
+                .iter()
+                .map(|p| format!("\"{}\"", json_escape(p)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                concat!(
+                    "{{\"target_addr\":\"{}\",\"patterns\":[{}],\"connected\":{},",
+                    "\"msgs_mirrored\":{},\"msgs_skipped_loop\":{},\"reconnects\":{},\"errors\":{}}}"
+                ),
+                json_escape(&ms.target_addr),
+                pats,
+                ms.stats.connected.load(Ordering::Relaxed),
+                ms.stats.msgs_mirrored.load(Ordering::Relaxed),
+                ms.stats.msgs_skipped_loop.load(Ordering::Relaxed),
+                ms.stats.reconnects.load(Ordering::Relaxed),
+                ms.stats.errors.load(Ordering::Relaxed),
+            )
+        }
+        None => "null".to_owned(),
+    };
+
     let body = format!(
         concat!(
             "{{\"healthy\":{},\"uptime_secs\":{},\"backend\":\"{}\",\"shards\":{},",
             "\"metrics\":{{\"active_conns\":{},\"msgs_published\":{},\"msgs_delivered\":{},",
-            "\"msgs_cancelled\":{},\"msgs_updated\":{},\"wal_group_commits\":{},",
+            "\"msgs_cancelled\":{},\"msgs_updated\":{},\"msgs_conflated\":{},\"wal_group_commits\":{},",
             "\"bytes_in\":{},\"bytes_out\":{},\"mesh_overflow_dropped\":{}}},",
-            "\"subjects\":[{}],\"cluster\":{}}}"
+            "\"subjects\":[{}],\"cluster\":{},\"mirror\":{}}}"
         ),
         healthy,
         uptime,
@@ -509,12 +547,14 @@ fn handle_overview(stream: &mut TcpStream, state: &UiShared) {
         m.msgs_delivered,
         m.msgs_cancelled,
         m.msgs_updated,
+        m.msgs_conflated,
         m.wal_group_commits,
         m.bytes_in,
         m.bytes_out,
         m.mesh_overflow_dropped,
         subjs_json,
-        cluster_json
+        cluster_json,
+        mirror_json
     );
     let _ = write_response(stream, 200, "application/json", body.as_bytes(), None);
 }

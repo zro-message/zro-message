@@ -367,6 +367,10 @@
           <div class="stat-val" id="s-cu">0 / 0</div>
         </div>
         <div class="stat">
+          <div class="stat-label"><svg class="ic" aria-hidden="true"><use href="#i-layers"/></svg>Conflated</div>
+          <div class="stat-val" id="s-conflated">0</div>
+        </div>
+        <div class="stat">
           <div class="stat-label"><svg class="ic" aria-hidden="true"><use href="#i-drive"/></svg>WAL group commits</div>
           <div class="stat-val" id="s-wal">0</div>
         </div>
@@ -399,7 +403,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" style="margin-bottom:14px;">
         <h3>
           <span class="h3-left"><svg class="ic" aria-hidden="true"><use href="#i-network"/></svg>Cluster topology</span>
           <span id="cluster-info" class="muted" style="font-weight:400;"></span>
@@ -410,6 +414,14 @@
             <tbody id="node-rows"></tbody>
           </table>
         </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span class="h3-left"><svg class="ic" aria-hidden="true"><use href="#i-arrow-right"/></svg>Async Geo-Replication Mirror</span>
+          <span id="mirror-badge" class="muted" style="font-weight:400;">Not configured</span>
+        </h3>
+        <div id="mirror-info" class="muted" style="font-size:12px;">Start with <span class="mono">--mirror-target &lt;addr&gt; --mirror-pattern &lt;pat&gt;</span> to enable multi-region mirroring.</div>
       </div>
     </section>
 
@@ -742,8 +754,25 @@ async function refreshOverview() {
     document.getElementById('s-pub').textContent = m.msgs_published.toLocaleString();
     document.getElementById('s-del').textContent = m.msgs_delivered.toLocaleString();
     document.getElementById('s-cu').textContent = `${m.msgs_cancelled} / ${m.msgs_updated}`;
+    document.getElementById('s-conflated').textContent = (m.msgs_conflated || 0).toLocaleString();
     document.getElementById('s-wal').textContent = m.wal_group_commits.toLocaleString();
     document.getElementById('s-drops').textContent = m.mesh_overflow_dropped;
+
+    const mBadge = document.getElementById('mirror-badge');
+    const mInfo = document.getElementById('mirror-info');
+    if (data.mirror) {
+      const mr = data.mirror;
+      mBadge.innerHTML = mr.connected
+        ? '<span class="badge">Connected</span>'
+        : '<span class="badge unhealthy">Reconnecting</span>';
+      mInfo.innerHTML =
+        `Target: <span class="mono">${esc(mr.target_addr)}</span> · Patterns: <span class="mono">${esc((mr.patterns || []).join(', '))}</span> · ` +
+        `Mirrored: <strong>${mr.msgs_mirrored.toLocaleString()}</strong> · Loops skipped: <strong>${mr.msgs_skipped_loop.toLocaleString()}</strong> · ` +
+        `Reconnects: <strong>${mr.reconnects}</strong>`;
+    } else {
+      mBadge.textContent = 'Not configured';
+      mInfo.innerHTML = 'Start with <span class="mono">--mirror-target &lt;addr&gt; --mirror-pattern &lt;pat&gt;</span> to enable multi-region mirroring.';
+    }
 
     const subjs = data.subjects || [];
     document.getElementById('subj-count').textContent = subjs.length;

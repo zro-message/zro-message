@@ -92,8 +92,8 @@ impl ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
-/// A fully decoded buffered frame: header, optional chunk metadata, and body bytes.
-type DecodedBufferedFrame = (FrameHeader, Option<ChunkMeta>, Vec<u8>);
+/// A fully decoded buffered frame: header, optional chunk metadata, optional origin cluster ID, and body bytes.
+type DecodedBufferedFrame = (FrameHeader, Option<ChunkMeta>, Option<u32>, Vec<u8>);
 
 /// Connection, timeout, keepalive, auth, buffer-bound, and reconnect options for [`ZroClient`].
 #[derive(Debug, Clone)]
@@ -192,6 +192,9 @@ pub struct PublishOptions {
     pub crc: bool,
     /// Optional caller-supplied UUIDv7 (if `None`, SDK generates `UuidV7::now()`).
     pub msg_uuid: Option<UuidV7>,
+    /// Optional originating cluster/region ID carried in `ExtHeader::OriginClusterId`
+    /// for async geo-replication anti-loop detection.
+    pub origin_cluster_id: Option<u32>,
 }
 
 impl Default for PublishOptions {
@@ -209,6 +212,7 @@ impl PublishOptions {
             priority: 0,
             crc: false,
             msg_uuid: None,
+            origin_cluster_id: None,
         }
     }
 
@@ -253,6 +257,11 @@ impl PublishOptions {
 
     pub const fn with_crc(mut self, enabled: bool) -> Self {
         self.crc = enabled;
+        self
+    }
+
+    pub const fn with_origin_cluster_id(mut self, cluster_id: u32) -> Self {
+        self.origin_cluster_id = Some(cluster_id);
         self
     }
 }
@@ -362,6 +371,7 @@ pub struct DeliveredMessage {
     pub sub_id: u32,
     pub category: DeliveryCategory,
     pub deliver_at_ms: u64,
+    pub origin_cluster_id: Option<u32>,
     pub payload: Vec<u8>,
 }
 
@@ -559,6 +569,7 @@ impl ChunkReassembler {
             sub_id: hdr.aux,
             category: entry.category,
             deliver_at_ms: entry.deliver_at_ms,
+            origin_cluster_id: None,
             payload: full,
         }))
     }
@@ -968,7 +979,13 @@ impl ZroClient {
             }));
         }
         let uuid = opts.msg_uuid.unwrap_or_else(UuidV7::now);
-        if payload.len() <= MAX_FRAME_BODY_LEN {
+        let origin_ext_overhead = if opts.origin_cluster_id.is_some() {
+            // 2B ext_len + 1B tag + 2B vlen + 4B u32
+            9
+        } else {
+            0
+        };
+        if payload.len() + origin_ext_overhead <= MAX_FRAME_BODY_LEN {
             let flags = FrameFlags::EMPTY
                 .with_tier(opts.tier)
                 .with_priority(opts.priority)
@@ -976,7 +993,11 @@ impl ZroClient {
             let hdr = FrameHeader::publish(subject_id, uuid, opts.category)
                 .with_deliver_at_ms(opts.deliver_at_ms)
                 .with_flags(flags);
-            self.send_frame(hdr, payload)?;
+            if let Some(cid) = opts.origin_cluster_id {
+                self.send_frame_with_ext(hdr, &[ExtHeader::OriginClusterId(cid)], payload)?;
+            } else {
+                self.send_frame(hdr, payload)?;
+            }
             return Ok(uuid);
         }
         self.send_chunked(subject_id, uuid, payload, opts, false)?;
@@ -1395,11 +1416,16 @@ impl ZroClient {
         let deadline = timeout.map(|d| Instant::now() + d);
         loop {
             match self.try_decode_buffered() {
-                Ok(Some((hdr, chunk_meta, payload))) => {
+                Ok(Some((hdr, chunk_meta, origin_cluster_id, payload))) => {
                     if hdr.opcode == Opcode::Deliver {
                         // Account credit per wire Deliver frame so chunked transfers never stall.
                         self.account_credit_no_drop(hdr.aux, payload.len());
-                        if let Some(msg) = self.handle_delivery_frame(hdr, chunk_meta, payload)? {
+                        if let Some(msg) = self.handle_delivery_frame(
+                            hdr,
+                            chunk_meta,
+                            origin_cluster_id,
+                            payload,
+                        )? {
                             return Ok(Some(msg));
                         }
                         if deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -1497,10 +1523,14 @@ impl ZroClient {
     }
 
     fn drain_buffered_for_poll(&mut self) -> Result<Option<Result<Option<DeliveredMessage>>>> {
-        while let Some((hdr, chunk_meta, payload)) = self.try_decode_buffered()? {
+        while let Some((hdr, chunk_meta, origin_cluster_id, payload)) =
+            self.try_decode_buffered()?
+        {
             if hdr.opcode == Opcode::Deliver {
                 self.account_credit_no_drop(hdr.aux, payload.len());
-                if let Some(msg) = self.handle_delivery_frame(hdr, chunk_meta, payload)? {
+                if let Some(msg) =
+                    self.handle_delivery_frame(hdr, chunk_meta, origin_cluster_id, payload)?
+                {
                     return Ok(Some(Ok(Some(msg))));
                 }
             } else if hdr.opcode == Opcode::NotLeader {
@@ -1520,6 +1550,7 @@ impl ZroClient {
         &mut self,
         hdr: FrameHeader,
         chunk_meta: Option<ChunkMeta>,
+        origin_cluster_id: Option<u32>,
         payload: Vec<u8>,
     ) -> Result<Option<DeliveredMessage>> {
         if !hdr.flags.is_chunked() {
@@ -1529,13 +1560,18 @@ impl ZroClient {
                 sub_id: hdr.aux,
                 category: hdr.category(),
                 deliver_at_ms: hdr.deliver_at_ms,
+                origin_cluster_id,
                 payload,
             }));
         }
         let Some(meta) = chunk_meta else {
             return Err(ClientError::Proto(ProtoError::MalformedExtHeaders));
         };
-        self.reassembler.push(hdr, meta, payload)
+        let mut msg = self.reassembler.push(hdr, meta, payload)?;
+        if let Some(ref mut m) = msg {
+            m.origin_cluster_id = origin_cluster_id;
+        }
+        Ok(msg)
     }
 
     /// Updates credit counters and sends `Opcode::Credit` when threshold is reached.
@@ -1592,13 +1628,18 @@ impl ZroClient {
         let deadline = Instant::now() + self.opts.control_timeout;
         loop {
             match self.try_decode_buffered()? {
-                Some((hdr, chunk_meta, payload)) => {
+                Some((hdr, chunk_meta, origin_cluster_id, payload)) => {
                     if hdr.opcode == expected {
                         return Ok((hdr, payload));
                     }
                     if hdr.opcode == Opcode::Deliver {
                         // Preserve concurrent deliveries arriving ahead of our control ACK (bounded!).
-                        if let Some(msg) = self.handle_delivery_frame(hdr, chunk_meta, payload)? {
+                        if let Some(msg) = self.handle_delivery_frame(
+                            hdr,
+                            chunk_meta,
+                            origin_cluster_id,
+                            payload,
+                        )? {
                             if self.buffered_deliveries.len() >= self.opts.max_buffered_deliveries {
                                 self.mark_broken();
                                 return Err(ClientError::BufferOverflow(
@@ -1682,12 +1723,15 @@ impl ZroClient {
             Ok((view, consumed)) => {
                 let hdr = view.header;
                 let mut chunk_meta = None;
-                if hdr.flags.is_chunked() {
+                let mut origin_cluster_id = None;
+                if hdr.flags.has_ext_headers() {
                     for ext in view.ext_headers() {
                         match ext {
                             Ok(ExtHeader::ChunkMeta(m)) => {
                                 chunk_meta = Some(m);
-                                break;
+                            }
+                            Ok(ExtHeader::OriginClusterId(cid)) => {
+                                origin_cluster_id = Some(cid);
                             }
                             Ok(_) => {}
                             Err(e) => {
@@ -1706,7 +1750,7 @@ impl ZroClient {
                     self.rx_buf.drain(..self.rx_pos);
                     self.rx_pos = 0;
                 }
-                Ok(Some((hdr, chunk_meta, payload)))
+                Ok(Some((hdr, chunk_meta, origin_cluster_id, payload)))
             }
             Err(ProtoError::Incomplete { .. }) => Ok(None),
             Err(e) => {

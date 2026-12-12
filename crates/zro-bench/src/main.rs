@@ -310,6 +310,7 @@ fn run_tcp_bench(
                     priority: 0,
                     crc,
                     msg_uuid: None,
+                    origin_cluster_id: None,
                 };
                 let payload = vec![0x5Au8; payload_len];
                 b.wait();
@@ -395,6 +396,7 @@ fn run_tcp_bench(
         priority: 0,
         crc,
         msg_uuid: None,
+        origin_cluster_id: None,
     };
 
     ready.wait();

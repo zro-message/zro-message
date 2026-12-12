@@ -1,4 +1,5 @@
 use rustc_hash::{FxHashMap, FxHashSet};
+use zro_storage::ConfigChangeType;
 
 use crate::storage::{PersistOp, RaftSnapshot, RecoveredPartitionState};
 use crate::topology::{NodeId, PartitionId};
@@ -86,6 +87,8 @@ pub struct PartitionRaft {
     pub partition_id: PartitionId,
     pub self_id: NodeId,
     pub peers: Vec<NodeId>, // sorted, excludes `self_id`
+    /// Non-voting learner nodes (receive replication but do not vote or count toward quorum).
+    pub learners: FxHashSet<NodeId>,
     pub timings: RaftTimings,
 
     pub role: RaftRole,
@@ -186,6 +189,7 @@ impl PartitionRaft {
             partition_id: recovered.partition_id,
             self_id,
             peers,
+            learners: FxHashSet::default(),
             timings,
             role: RaftRole::Follower,
             current_term: recovered.current_term,
@@ -232,7 +236,64 @@ impl PartitionRaft {
 
     #[inline]
     pub fn quorum_size(&self) -> usize {
-        self.peers.len().div_ceil(2) + 1
+        let voting_peers = self
+            .peers
+            .iter()
+            .filter(|p| !self.learners.contains(p))
+            .count();
+        let self_votes = usize::from(!self.learners.contains(&self.self_id));
+        (voting_peers + self_votes) / 2 + 1
+    }
+
+    /// Apply a committed single-server Raft membership change (Ongaro §4.1).
+    pub fn apply_membership_change(
+        &mut self,
+        change_type: ConfigChangeType,
+        node_id: NodeId,
+        now_ms: u64,
+    ) {
+        match change_type {
+            ConfigChangeType::AddLearner => {
+                self.learners.insert(node_id);
+                if node_id != self.self_id && !self.peers.contains(&node_id) {
+                    self.peers.push(node_id);
+                    self.peers.sort_unstable();
+                    self.next_index
+                        .insert(node_id, self.last_log_index().saturating_add(1));
+                    self.match_index.insert(node_id, 0);
+                }
+            }
+            ConfigChangeType::AddVoter => {
+                self.learners.remove(&node_id);
+                if node_id != self.self_id && !self.peers.contains(&node_id) {
+                    self.peers.push(node_id);
+                    self.peers.sort_unstable();
+                    self.next_index
+                        .insert(node_id, self.last_log_index().saturating_add(1));
+                    self.match_index.insert(node_id, 0);
+                }
+                if node_id != self.self_id && self.role == RaftRole::Leader {
+                    self.peer_last_ack_ms.entry(node_id).or_insert(now_ms);
+                }
+            }
+            ConfigChangeType::RemoveVoter => {
+                self.learners.remove(&node_id);
+                self.peers.retain(|&p| p != node_id);
+                self.next_index.remove(&node_id);
+                self.match_index.remove(&node_id);
+                self.peer_last_ack_ms.remove(&node_id);
+                self.peer_probing.remove(&node_id);
+                self.peer_snap_offset.remove(&node_id);
+                self.pre_votes.remove(&node_id);
+                self.votes.remove(&node_id);
+                if node_id == self.self_id && self.role == RaftRole::Leader {
+                    self.role = RaftRole::Follower;
+                    self.leader_id = None;
+                } else if self.role == RaftRole::Leader {
+                    self.advance_commit_index();
+                }
+            }
+        }
     }
 
     #[inline]
@@ -343,8 +404,11 @@ impl PartitionRaft {
     }
 
     fn quorum_alive_count(&self, now_ms: u64) -> usize {
-        let mut alive = 1usize; // self
+        let mut alive = usize::from(!self.learners.contains(&self.self_id));
         for &p in &self.peers {
+            if self.learners.contains(&p) {
+                continue;
+            }
             let last = self.peer_last_ack_ms.get(&p).copied().unwrap_or(0);
             if last > 0 && now_ms.saturating_sub(last) <= self.timings.leader_lease_ms {
                 alive += 1;
@@ -527,6 +591,10 @@ impl PartitionRaft {
     }
 
     fn start_pre_vote(&mut self, now_ms: u64, out_rpcs: &mut Vec<(NodeId, RaftRpc)>) {
+        if self.learners.contains(&self.self_id) {
+            self.reset_election_deadline(now_ms);
+            return;
+        }
         self.role = RaftRole::PreCandidate;
         self.leader_id = None;
         self.pre_votes.clear();
@@ -535,6 +603,9 @@ impl PartitionRaft {
 
         let next_term = self.current_term + 1;
         for &peer in &self.peers {
+            if self.learners.contains(&peer) {
+                continue;
+            }
             out_rpcs.push((
                 peer,
                 RaftRpc::PreVoteReq {
@@ -549,6 +620,10 @@ impl PartitionRaft {
     }
 
     fn start_election(&mut self, now_ms: u64, out_rpcs: &mut Vec<(NodeId, RaftRpc)>) {
+        if self.learners.contains(&self.self_id) {
+            self.reset_election_deadline(now_ms);
+            return;
+        }
         self.role = RaftRole::Candidate;
         self.current_term += 1;
         self.voted_for = Some(self.self_id);
@@ -564,6 +639,9 @@ impl PartitionRaft {
         });
 
         for &peer in &self.peers {
+            if self.learners.contains(&peer) {
+                continue;
+            }
             out_rpcs.push((
                 peer,
                 RaftRpc::VoteReq {
@@ -1313,12 +1391,21 @@ impl PartitionRaft {
 
     fn advance_commit_index(&mut self) {
         let mut matches = Vec::with_capacity(self.peers.len() + 1);
-        matches.push(self.last_log_index());
+        if !self.learners.contains(&self.self_id) {
+            matches.push(self.last_log_index());
+        }
         for &p in &self.peers {
+            if self.learners.contains(&p) {
+                continue;
+            }
             matches.push(self.match_index.get(&p).copied().unwrap_or(0));
         }
+        if matches.is_empty() {
+            return;
+        }
         matches.sort_unstable_by(|a, b| b.cmp(a));
-        let quorum_match = matches[self.quorum_size() - 1];
+        let idx = self.quorum_size().saturating_sub(1).min(matches.len() - 1);
+        let quorum_match = matches[idx];
         // Raft Figure 2 safety rule: only commit entries from `current_term` directly.
         if quorum_match > self.commit_index && self.term_at(quorum_match) == Some(self.current_term)
         {

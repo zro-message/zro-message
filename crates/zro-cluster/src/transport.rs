@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -63,6 +63,7 @@ impl FaultInjector {
 pub(crate) struct PeerTransport {
     self_id: NodeId,
     peer_senders: FxHashMap<NodeId, SyncSender<Vec<u8>>>,
+    known_peers: Arc<RwLock<FxHashSet<NodeId>>>,
     raft_secret: Option<Arc<Vec<u8>>>,
     faults: Arc<FaultInjector>,
     shutdown: Arc<AtomicBool>,
@@ -88,13 +89,13 @@ impl PeerTransport {
         listener.set_nonblocking(true)?;
 
         let secret_arc = raft_secret.map(Arc::new);
-        let known_peers: Arc<FxHashSet<NodeId>> = Arc::new(
+        let known_peers: Arc<RwLock<FxHashSet<NodeId>>> = Arc::new(RwLock::new(
             peers
                 .iter()
                 .map(|p| p.node_id)
                 .filter(|&id| id != self_id)
                 .collect(),
-        );
+        ));
         let on_rpc = Arc::new(on_rpc);
         let rx_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -193,12 +194,52 @@ impl PeerTransport {
         Ok(Self {
             self_id,
             peer_senders,
+            known_peers,
             raft_secret: secret_arc,
             faults,
             shutdown,
             threads,
             rx_handles,
         })
+    }
+
+    /// Dynamically register a new cluster peer (voter or learner) without restarting the node.
+    pub(crate) fn add_peer(&mut self, peer: &ClusterPeer) {
+        if peer.node_id == self.self_id {
+            return;
+        }
+        {
+            let mut guard = self.known_peers.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(peer.node_id);
+        }
+        if self.peer_senders.contains_key(&peer.node_id) {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(OUTBOUND_QUEUE_CAP);
+        self.peer_senders.insert(peer.node_id, tx);
+
+        let self_id = self.self_id;
+        let peer_id = peer.node_id;
+        let addr = peer.raft_addr.clone();
+        let faults_cl = Arc::clone(&self.faults);
+        let shut = Arc::clone(&self.shutdown);
+        if let Ok(h) = thread::Builder::new()
+            .name(format!("zro-raft-tx-{self_id}-to-{peer_id}"))
+            .spawn(move || {
+                run_peer_sender(peer_id, addr, rx, faults_cl, shut);
+            })
+        {
+            self.threads.push(h);
+        }
+    }
+
+    /// Dynamically remove a cluster peer and close its outbound sender queue.
+    pub(crate) fn remove_peer(&mut self, node_id: NodeId) {
+        {
+            let mut guard = self.known_peers.write().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&node_id);
+        }
+        self.peer_senders.remove(&node_id);
     }
 
     #[inline]
@@ -311,7 +352,7 @@ fn read_peer_stream<F>(
     mut stream: TcpStream,
     on_rpc: &F,
     secret: Option<&[u8]>,
-    known_peers: &FxHashSet<NodeId>,
+    known_peers: &RwLock<FxHashSet<NodeId>>,
     faults: &FaultInjector,
     shutdown: &AtomicBool,
     frame_budget: Duration,
@@ -341,7 +382,11 @@ fn read_peer_stream<F>(
         match RaftRpc::decode_frame(&body, secret) {
             Ok((from, rpc)) => {
                 // Reject unknown / spoofed peer IDs immediately (rt#8).
-                if !known_peers.contains(&from) {
+                if !known_peers
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&from)
+                {
                     break;
                 }
                 if faults.should_drop(from) {
@@ -438,7 +483,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
 
-        let known: FxHashSet<NodeId> = [2u32].into_iter().collect();
+        let known: RwLock<FxHashSet<NodeId>> = RwLock::new([2u32].into_iter().collect());
         let faults = FaultInjector::new();
         let shutdown = AtomicBool::new(false);
         let cb = |_from: NodeId, _rpc: RaftRpc| true;

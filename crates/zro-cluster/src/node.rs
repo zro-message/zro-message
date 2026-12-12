@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use zro_storage::WalRecord;
+use zro_storage::{ConfigChangeType, WalRecord};
 
 use crate::raft::{PartitionRaft, RaftRole, RaftTimings};
 use crate::storage::{
@@ -404,6 +404,62 @@ impl ClusterNode {
         Ok(reply_rx)
     }
 
+    /// Propose a single-server Raft membership change (Ongaro §4.1) on one partition.
+    pub fn propose_config_change(
+        &self,
+        partition_id: PartitionId,
+        change_type: ConfigChangeType,
+        peer: ClusterPeer,
+        timeout: Duration,
+    ) -> Result<u64> {
+        let rec = WalRecord::ConfigChange {
+            change_type,
+            node_id: peer.node_id,
+            client_addr: peer.client_addr,
+            raft_addr: peer.raft_addr,
+        };
+        let rx = self.propose_to_partition_async(partition_id, rec)?;
+        rx.recv_timeout(timeout)
+            .map_err(|_| ClusterError::QuorumTimeout)?
+    }
+
+    /// Add (or promote) a peer across all partitions owned by this node's Raft leaders.
+    /// Set `as_learner = true` to stage a non-voting learner before promoting to voter.
+    pub fn add_peer(&self, peer: ClusterPeer, as_learner: bool, timeout: Duration) -> Result<()> {
+        if peer.node_id == 0 {
+            return Err(ClusterError::InvalidConfig(
+                "peer node_id must be >= 1".into(),
+            ));
+        }
+        let change_type = if as_learner {
+            ConfigChangeType::AddLearner
+        } else {
+            ConfigChangeType::AddVoter
+        };
+        for pid in 0..self.num_partitions {
+            self.propose_config_change(pid, change_type, peer.clone(), timeout)?;
+        }
+        Ok(())
+    }
+
+    /// Remove a peer across all partitions owned by this node's Raft leaders.
+    pub fn remove_peer(&self, node_id: NodeId, timeout: Duration) -> Result<()> {
+        if node_id == 0 {
+            return Err(ClusterError::InvalidConfig(
+                "peer node_id must be >= 1".into(),
+            ));
+        }
+        let peer = ClusterPeer {
+            node_id,
+            client_addr: String::new(),
+            raft_addr: String::new(),
+        };
+        for pid in 0..self.num_partitions {
+            self.propose_config_change(pid, ConfigChangeType::RemoveVoter, peer.clone(), timeout)?;
+        }
+        Ok(())
+    }
+
     /// Returns `false` once the Multi-Raft engine halted because Raft state could not be
     /// durably persisted (rt#1/rt#21). A `false` node must be treated as DOWN: it no longer
     /// replicates, commits, or acknowledges anything, and all proposals fail.
@@ -494,12 +550,12 @@ fn run_multiraft_loop(
     self_id: NodeId,
     all_node_ids: &[NodeId],
     num_partitions: u16,
-    nodes_vec: Vec<(NodeId, String)>,
-    peer_client_addrs: FxHashMap<NodeId, String>,
+    mut nodes_vec: Vec<(NodeId, String)>,
+    mut peer_client_addrs: FxHashMap<NodeId, String>,
     timings: RaftTimings,
     mut store: Option<RaftStore>,
     recovered_raw: Vec<RecoveredPartitionState>,
-    transport: PeerTransport,
+    mut transport: PeerTransport,
     ev_rx: Receiver<EngineEvent>,
     topology: Arc<RwLock<TopologySnapshot>>,
     shutdown: Arc<AtomicBool>,
@@ -515,6 +571,50 @@ fn run_multiraft_loop(
         .into_iter()
         .map(|rec| PartitionRaft::from_recovered(rec, self_id, all_node_ids, start_ms, timings))
         .collect();
+    // Replay any committed ConfigChange entries from recovered Raft logs so dynamic membership
+    // survives full node restarts.
+    for p in &mut partitions {
+        let committed_configs: Vec<(ConfigChangeType, NodeId, String, String)> = p
+            .log_entries()
+            .iter()
+            .filter(|e| e.index <= p.commit_index && !e.data.is_empty())
+            .filter_map(|e| WalRecord::decode(&e.data).ok().map(|(r, _)| r))
+            .filter_map(|r| match r {
+                WalRecord::ConfigChange {
+                    change_type,
+                    node_id,
+                    client_addr,
+                    raft_addr,
+                } => Some((change_type, node_id, client_addr, raft_addr)),
+                _ => None,
+            })
+            .collect();
+        for (change_type, node_id, client_addr, raft_addr) in committed_configs {
+            p.apply_membership_change(change_type, node_id, start_ms);
+            match change_type {
+                ConfigChangeType::AddLearner | ConfigChangeType::AddVoter => {
+                    if !raft_addr.is_empty() {
+                        transport.add_peer(&ClusterPeer {
+                            node_id,
+                            client_addr: client_addr.clone(),
+                            raft_addr,
+                        });
+                    }
+                    if !client_addr.is_empty() {
+                        peer_client_addrs.insert(node_id, client_addr.clone());
+                        if !nodes_vec.iter().any(|(id, _)| *id == node_id) {
+                            nodes_vec.push((node_id, client_addr));
+                            nodes_vec.sort_by_key(|(id, _)| *id);
+                        }
+                    }
+                }
+                ConfigChangeType::RemoveVoter => {
+                    peer_client_addrs.remove(&node_id);
+                    nodes_vec.retain(|(id, _)| *id != node_id);
+                }
+            }
+        }
+    }
     let mut pending: Vec<Vec<PendingCommit>> = (0..num_partitions).map(|_| Vec::new()).collect();
 
     // Persist any initial single-node boot hard-state/no-op ops. Failures are NOT dropped:
@@ -783,6 +883,8 @@ fn run_multiraft_loop(
         // Apply installed snapshots & newly committed entries, and notify waiting callers!
         let mut committed_callbacks: Vec<(PartitionId, u64, WalRecord, bool)> = Vec::new();
         let mut ready_replies: Vec<(Sender<Result<u64>>, Result<u64>)> = Vec::new();
+        let mut pending_config_removals: Vec<NodeId> = Vec::new();
+        let mut topo_dirty = false;
 
         for pid in 0..num_partitions as usize {
             let p = &mut partitions[pid];
@@ -808,6 +910,41 @@ fn run_multiraft_loop(
                     if !entry.data.is_empty()
                         && let Ok((rec, _)) = WalRecord::decode(&entry.data)
                     {
+                        if let WalRecord::ConfigChange {
+                            change_type,
+                            node_id,
+                            ref client_addr,
+                            ref raft_addr,
+                        } = rec
+                        {
+                            p.apply_membership_change(change_type, node_id, now);
+                            topo_dirty = true;
+                            match change_type {
+                                ConfigChangeType::AddLearner | ConfigChangeType::AddVoter => {
+                                    if !raft_addr.is_empty() {
+                                        transport.add_peer(&ClusterPeer {
+                                            node_id,
+                                            client_addr: client_addr.clone(),
+                                            raft_addr: raft_addr.clone(),
+                                        });
+                                    }
+                                    if !client_addr.is_empty() {
+                                        peer_client_addrs.insert(node_id, client_addr.clone());
+                                        if let Some(existing) =
+                                            nodes_vec.iter_mut().find(|(id, _)| *id == node_id)
+                                        {
+                                            existing.1 = client_addr.clone();
+                                        } else {
+                                            nodes_vec.push((node_id, client_addr.clone()));
+                                            nodes_vec.sort_by_key(|(id, _)| *id);
+                                        }
+                                    }
+                                }
+                                ConfigChangeType::RemoveVoter => {
+                                    pending_config_removals.push(node_id);
+                                }
+                            }
+                        }
                         committed_callbacks.push((pid as PartitionId, entry.index, rec, is_leader));
                     }
                 }
@@ -824,6 +961,17 @@ fn run_multiraft_loop(
             }
         }
 
+        for removed_id in pending_config_removals {
+            let still_present = partitions
+                .iter()
+                .any(|p| p.peers.contains(&removed_id) || p.learners.contains(&removed_id));
+            if !still_present {
+                transport.remove_peer(removed_id);
+                peer_client_addrs.remove(&removed_id);
+                nodes_vec.retain(|(id, _)| *id != removed_id);
+            }
+        }
+
         if let Some(ref cb) = on_commit_indexed {
             for (pid, log_index, rec, is_leader) in committed_callbacks {
                 cb(pid, log_index, rec, is_leader);
@@ -837,8 +985,8 @@ fn run_multiraft_loop(
             let _ = tx.send(res);
         }
 
-        // Refresh topology snapshot periodically (every 20ms)
-        if now.saturating_sub(last_topo_publish_ms) >= 20 {
+        // Refresh topology snapshot immediately on membership change or every 20ms.
+        if topo_dirty || now.saturating_sub(last_topo_publish_ms) >= 20 {
             last_topo_publish_ms = now;
             let part_rows: Vec<(PartitionId, NodeId, u64)> = partitions
                 .iter()

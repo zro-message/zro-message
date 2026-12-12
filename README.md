@@ -9,7 +9,7 @@
 - **Unified 3-Tier Delivery Engine**
   - **Tier 0 — Ephemeral Zero-Copy**: Lock-free, in-memory routing optimized for microsecond tail latency.
   - **Tier 1 — Local `O_DIRECT` WAL + Adaptive Group Commit**: 4 KiB-aligned segmented WAL with `fdatasync` group commit, torn-write & `SIGKILL` crash recovery, and automatic segment garbage collection.
-  - **Tier 2 — Fixed-K Sharded Multi-Raft Quorum (`RF=3`)**: Pre-Vote, Check-Quorum, monotonic Leader Lease, disk durability barrier before `AppendResp`, Jump Consistent Hash multiplexing across fixed `K` partitions, periodic `ZRS1` state-machine snapshots with log compaction, batched async replicated ACKs (zero hot-path latency), and configurable WAN Raft timing flags.
+  - **Tier 2 — Fixed-K Sharded Multi-Raft Quorum (`RF=3`)**: Pre-Vote, Check-Quorum, monotonic Leader Lease, disk durability barrier before `AppendResp`, Jump Consistent Hash multiplexing across fixed `K` partitions, periodic `ZRS1` state-machine snapshots with log compaction, batched async replicated ACKs (zero hot-path latency), online **Dynamic Cluster Membership** (Ongaro §4.1 Learner → Voter promotion & live node removal), and configurable WAN Raft timing flags.
 
 - **Thread-per-Core Architecture**
   - Pinned shard threads (`SO_REUSEPORT` + `TCP_NODELAY`), lock-free wait-free `SpscRing` cross-shard mesh, native Linux `io_uring` reactor with coalesced `eventfd` wakeups, and automatic POSIX `poll` fallback.
@@ -25,6 +25,7 @@
   - Per-consumer credit-based flow control backed by a bounded circular `SpillRing` on disk so slow consumers never stall healthy subscribers or exhaust broker memory.
   - Opt-in **Last-Value / Conflation Mode** (`--conflate-pattern`) with Broadcast Last-Value Cache (LVC) — replaces superseded pending messages in `O(1)` so state-snapshot feeds never build stale backlogs.
   - Opt-in **Immutable WORM Audit Log & Historical Replay** (`--retain-pattern`, `--retain-max-age-secs`, `--retain-max-bytes`) — chained CRC32C archive segments with `UUIDv7` sparse time-range replay (`from_ts..to_ts`) accessible off hot-path and in the Web Console.
+  - Built-in **Async Geo-Replication (Multi-Region Mirroring)** (`--mirror-target`, `--mirror-pattern`, `--cluster-id`, `--mirror-target-cluster-id`, `--mirror-tls-ca`) — preserves original `UUIDv7`, prevents bi-directional loops via `ExtHeader::OriginClusterId`, and catches up automatically after WAN outages with zero local publish latency penalty.
   - Per-message `ACK`, `NACK` (immediate or delayed retry), configurable ACK timeout redelivery (`--ack-wait-ms`), and `TERM` → Declarative Dead-Letter Subjects (`dlq.<subject>`).
 
 - **Security, Observability, Management UI & Edge Gateways**

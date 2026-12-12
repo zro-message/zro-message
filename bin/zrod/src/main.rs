@@ -8,9 +8,11 @@ use std::time::Duration;
 use clap::Parser;
 use zro_cluster::{ClusterConfig, ClusterPeer, RaftTimings};
 use zro_gateway::{
-    AdminUiConfig, AdminUiServer, MqttGateway, MqttGatewayConfig, NatsGateway, NatsGatewayConfig,
+    AdminUiConfig, AdminUiServer, MirrorConfig, MirrorUiStatus, MirrorWorker, MqttGateway,
+    MqttGatewayConfig, NatsGateway, NatsGatewayConfig,
 };
 use zro_mem::{PAGE_SIZE, SlabClass, SlabPool};
+use zro_proto::DeliveryTier;
 use zro_runtime::{BrokerConfig, BrokerServer, probe_io_uring};
 use zro_security::{SecurityPolicy, TlsGateway, build_server_config_from_pem};
 use zro_telemetry::MetricsServer;
@@ -155,6 +157,30 @@ struct Args {
     /// Maximum total bytes for WORM audit archive segments (0 = unlimited; default: 1 GiB)
     #[arg(long, default_value_t = 1024 * 1024 * 1024)]
     retain_max_bytes: u64,
+
+    /// Local cluster/region ID stamped on async geo-replicated frames for anti-loop detection
+    #[arg(long, default_value_t = 1)]
+    cluster_id: u32,
+
+    /// Remote region broker address for Async Geo-Replication mirroring (e.g. uk-zrod:7222)
+    #[arg(long)]
+    mirror_target: Option<String>,
+
+    /// Remote target cluster/region ID for anti-loop suppression (must differ from --cluster-id)
+    #[arg(long, default_value_t = 2)]
+    mirror_target_cluster_id: u32,
+
+    /// Subject wildcard patterns mirrored asynchronously to --mirror-target (repeatable, e.g. --mirror-pattern "exec.>")
+    #[arg(long = "mirror-pattern")]
+    mirror_patterns: Vec<String>,
+
+    /// Optional bearer auth token when connecting to --mirror-target
+    #[arg(long)]
+    mirror_auth_token: Option<String>,
+
+    /// Optional PEM CA certificate file path for TLS 1.3 connection to --mirror-target
+    #[arg(long)]
+    mirror_tls_ca: Option<PathBuf>,
 
     /// Probe OS/kernel capabilities (io_uring, page-aligned slabs, CPU cores) and exit
     #[arg(long, default_value_t = false)]
@@ -448,8 +474,57 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
+    let mirror_worker = match args.mirror_target.clone() {
+        Some(target_addr) => {
+            if args.mirror_patterns.is_empty() {
+                return Err("--mirror-target requires at least one --mirror-pattern".into());
+            }
+            if args.cluster_id == args.mirror_target_cluster_id {
+                return Err(format!(
+                    "--cluster-id ({}) and --mirror-target-cluster-id ({}) must differ to prevent loops",
+                    args.cluster_id, args.mirror_target_cluster_id
+                ));
+            }
+            let tls_ca_pem = match &args.mirror_tls_ca {
+                Some(path) => Some(
+                    fs::read_to_string(path)
+                        .map_err(|e| format!("failed to read --mirror-tls-ca {}: {e}", path.display()))?,
+                ),
+                None => None,
+            };
+            let worker = MirrorWorker::start(MirrorConfig {
+                source_addr: backend_addr.to_string(),
+                source_auth_token: gateway_auth_token.clone(),
+                target_addr: target_addr.clone(),
+                target_auth_token: args.mirror_auth_token.clone(),
+                target_tls_ca_pem: tls_ca_pem,
+                target_tls_server_name: None,
+                patterns: args.mirror_patterns.clone(),
+                local_cluster_id: args.cluster_id,
+                target_cluster_id: args.mirror_target_cluster_id,
+                target_tier: DeliveryTier::LocalWal,
+                subjects_provider: handle.subjects_provider(),
+            })
+            .map_err(|e| format!("failed to start Async Geo-Replication mirror: {e}"))?;
+            println!(
+                "  Geo-Replication : -> {} (cluster {} -> {}, patterns: {})",
+                target_addr,
+                args.cluster_id,
+                args.mirror_target_cluster_id,
+                args.mirror_patterns.join(", ")
+            );
+            Some(worker)
+        }
+        None => None,
+    };
+
     let admin_ui = match ui_cfg_params {
         Some((addr, username, password)) => {
+            let mirror_status = mirror_worker.as_ref().map(|mw| MirrorUiStatus {
+                target_addr: mw.target_addr().to_owned(),
+                patterns: mw.patterns().to_vec(),
+                stats: mw.stats(),
+            });
             let srv = AdminUiServer::start(AdminUiConfig {
                 listen_addr: addr,
                 backend_addr,
@@ -463,6 +538,7 @@ fn run() -> Result<(), String> {
                 subjects_provider: handle.subjects_provider(),
                 messages_provider: handle.messages_provider(),
                 replay_provider: handle.replay_provider(),
+                mirror_status,
                 max_connections: 64,
             })
             .map_err(|e| format!("failed to start Web Management UI on {addr}: {e}"))?;
@@ -492,6 +568,7 @@ fn run() -> Result<(), String> {
 
     println!("Shutting down zrod gracefully...");
     drop(admin_ui);
+    drop(mirror_worker);
     drop(tls_gw);
     drop(mqtt_gw);
     drop(nats_gw);

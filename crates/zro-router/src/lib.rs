@@ -1281,6 +1281,7 @@ impl ShardRouter {
                     self.replay_wal_record(WalRecord::Ack { msg_uuid }, now_ms);
                 }
             }
+            WalRecord::ConfigChange { .. } => {}
             WalRecord::Ack { msg_uuid } => {
                 // Legacy Ack carries no consumer identity: NEVER prematurely delete an active
                 // `MaxConsumers(N)` message whose `already_delivered < N`!

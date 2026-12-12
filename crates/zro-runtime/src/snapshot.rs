@@ -194,6 +194,7 @@ impl PartitionMirror {
                     self.active_msgs.remove(u);
                 }
             }
+            WalRecord::ConfigChange { .. } => {}
             WalRecord::AckConsumer {
                 msg_uuid,
                 completed,

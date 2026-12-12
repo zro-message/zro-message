@@ -463,15 +463,14 @@ impl BrokerServer {
         }
         let wakers = Arc::new(wakers_vec);
 
-        // Compute collision-free strided subject-ID allocation from sorted peer rank (rt#25).
+        // Collision-free node-ID-based subject-ID allocation so dynamic cluster membership
+        // (adding/removing nodes online) never collides with previously allocated subject IDs.
+        const CLUSTER_SUBJECT_ID_STRIDE: u32 = 64;
         let (ctrl_start_id, ctrl_stride) = match &config.cluster {
-            Some(c) => {
-                let mut ids: Vec<u32> = c.peers.iter().map(|p| p.node_id).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                let rank = ids.iter().position(|&id| id == c.self_id).unwrap_or(0) as u32;
-                (1 + rank, (ids.len() as u32).max(1))
-            }
+            Some(c) => (
+                c.self_id.max(1),
+                CLUSTER_SUBJECT_ID_STRIDE.max(c.self_id.saturating_add(1)),
+            ),
             None => (1, 1),
         };
         let control = Arc::new(ControlPlane::new(ctrl_start_id, ctrl_stride, num_shards));

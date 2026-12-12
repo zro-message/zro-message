@@ -147,7 +147,8 @@ pub(crate) fn wal_record_subject_id(rec: &WalRecord) -> Option<u32> {
         | WalRecord::DeliveredTo { .. }
         | WalRecord::Ack { .. }
         | WalRecord::AckConsumer { .. }
-        | WalRecord::DeadLetter { .. } => None,
+        | WalRecord::DeadLetter { .. }
+        | WalRecord::ConfigChange { .. } => None,
     }
 }
 

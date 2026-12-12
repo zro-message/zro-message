@@ -8,10 +8,12 @@
 //!   `DISCONNECT`), translating `/` + `+` + `#` topics to `zromessage` `.` + `*` + `>` subjects.
 
 mod admin_ui;
+mod mirror;
 mod mqtt;
 mod nats;
 
-pub use admin_ui::{AdminUiConfig, AdminUiServer};
+pub use admin_ui::{AdminUiConfig, AdminUiServer, MirrorUiStatus};
+pub use mirror::{MirrorConfig, MirrorStats, MirrorWorker};
 pub use mqtt::{
     MqttGateway, MqttGatewayConfig, mqtt_filter_to_zro, mqtt_filter_to_zro_patterns,
     mqtt_topic_to_zro, validate_mqtt_filter, zro_subject_to_mqtt,

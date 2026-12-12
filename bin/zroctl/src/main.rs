@@ -239,6 +239,7 @@ fn run() -> Result<(), String> {
                     priority,
                     crc,
                     msg_uuid: None,
+                    origin_cluster_id: None,
                 };
                 if delay_ms > 0 {
                     pub_opts = pub_opts.with_delay(Duration::from_millis(delay_ms));
@@ -357,6 +358,7 @@ fn run_single(cli: Cli, opts: ClusterOptions) -> Result<(), String> {
                 priority,
                 crc,
                 msg_uuid: None,
+                origin_cluster_id: None,
             };
             if delay_ms > 0 {
                 pub_opts = pub_opts.with_delay(Duration::from_millis(delay_ms));

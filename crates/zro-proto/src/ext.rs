@@ -6,6 +6,7 @@ const TAG_DEDUP_ID: u8 = 0x03;
 const TAG_CHUNK_META: u8 = 0x04;
 const TAG_COMPRESSION: u8 = 0x05;
 const TAG_CUSTOM_KV: u8 = 0x06;
+const TAG_ORIGIN_CLUSTER: u8 = 0x07;
 
 /// Optional payload compression indicator carried in `ExtHeader::Compression`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +72,9 @@ pub enum ExtHeader<'a> {
     ChunkMeta(ChunkMeta),
     Compression(CompressionAlgo),
     CustomKv { key: &'a [u8], val: &'a [u8] },
+    /// Originating cluster/region ID stamped by async geo-replication (`MirrorWorker`)
+    /// to prevent infinite forwarding loops across bi-directional / multi-region links.
+    OriginClusterId(u32),
     Unknown { tag: u8, data: &'a [u8] },
 }
 
@@ -81,6 +85,7 @@ impl<'a> ExtHeader<'a> {
             Self::DelayMs(_) | Self::TtlMs(_) => 8,
             Self::DedupId(_) | Self::ChunkMeta(_) => 16,
             Self::Compression(_) => 1,
+            Self::OriginClusterId(_) => 4,
             Self::CustomKv { key, val } => 2 + key.len() + val.len(),
             Self::Unknown { data, .. } => data.len(),
         }
@@ -166,6 +171,11 @@ pub fn encode_ext_headers(headers: &[ExtHeader<'_>], dst: &mut [u8]) -> Result<u
                 let k_end = pos + 5 + key.len();
                 dst[pos + 5..k_end].copy_from_slice(key);
                 dst[k_end..k_end + val.len()].copy_from_slice(val);
+            }
+            ExtHeader::OriginClusterId(cid) => {
+                dst[pos] = TAG_ORIGIN_CLUSTER;
+                dst[pos + 1..pos + 3].copy_from_slice(&vlen_bytes);
+                dst[pos + 3..pos + 7].copy_from_slice(&cid.to_le_bytes());
             }
             ExtHeader::Unknown { tag, data } => {
                 dst[pos] = *tag;
@@ -263,6 +273,15 @@ impl<'a> Iterator for ExtHeaderIter<'a> {
                             val: &val[2 + klen..],
                         })
                     }
+                }
+            }
+            TAG_ORIGIN_CLUSTER => {
+                if val.len() != 4 {
+                    Err(ProtoError::MalformedExtHeaders)
+                } else {
+                    Ok(ExtHeader::OriginClusterId(u32::from_le_bytes(
+                        val.try_into().unwrap(),
+                    )))
                 }
             }
             other => Ok(ExtHeader::Unknown {

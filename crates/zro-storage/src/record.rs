@@ -13,6 +13,32 @@ const REC_DELIVERED_TO: u8 = 8;
 const REC_ACK_CONSUMER: u8 = 9;
 const REC_PUBLISH_EXT: u8 = 10;
 const REC_ACK_BATCH: u8 = 11;
+const REC_CONFIG_CHANGE: u8 = 12;
+
+/// Single-server Raft cluster membership change kind (Ongaro §4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ConfigChangeType {
+    /// Add or promote a node to full voting member.
+    AddVoter = 1,
+    /// Remove a voting or learner node from the cluster.
+    RemoveVoter = 2,
+    /// Add a non-voting learner that catches up via AppendEntries/InstallSnapshot
+    /// without affecting quorum until promoted via `AddVoter`.
+    AddLearner = 3,
+}
+
+impl ConfigChangeType {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::AddVoter),
+            2 => Some(Self::RemoveVoter),
+            3 => Some(Self::AddLearner),
+            _ => None,
+        }
+    }
+}
 
 /// Append-only WAL record types persisted sequentially into [`crate::ShardWal`].
 ///
@@ -97,6 +123,13 @@ pub enum WalRecord {
     AckBatch {
         subject_id: u32,
         uuids: Vec<UuidV7>,
+    },
+    /// Dynamic Multi-Raft cluster membership change (`Feature #1B`, Ongaro §4.1).
+    ConfigChange {
+        change_type: ConfigChangeType,
+        node_id: u32,
+        client_addr: String,
+        raft_addr: String,
     },
 }
 
@@ -282,6 +315,27 @@ impl WalRecord {
                 for u in uuids {
                     dst.extend_from_slice(u.as_bytes());
                 }
+            }
+            Self::ConfigChange {
+                change_type,
+                node_id,
+                client_addr,
+                raft_addr,
+            } => {
+                let cb = client_addr.as_bytes();
+                let rb = raft_addr.as_bytes();
+                let (Ok(clen), Ok(rlen)) = (u16::try_from(cb.len()), u16::try_from(rb.len()))
+                else {
+                    dst.truncate(len_pos);
+                    return Err(StorageError::CorruptRecord);
+                };
+                dst.push(REC_CONFIG_CHANGE);
+                dst.push(*change_type as u8);
+                dst.extend_from_slice(&node_id.to_le_bytes());
+                dst.extend_from_slice(&clen.to_le_bytes());
+                dst.extend_from_slice(cb);
+                dst.extend_from_slice(&rlen.to_le_bytes());
+                dst.extend_from_slice(rb);
             }
         }
 
@@ -544,6 +598,39 @@ impl WalRecord {
                     pos += 16;
                 }
                 Self::AckBatch { subject_id, uuids }
+            }
+            REC_CONFIG_CHANGE => {
+                if b.len() < 10 {
+                    return Err(StorageError::CorruptRecord);
+                }
+                let change_type =
+                    ConfigChangeType::from_u8(b[1]).ok_or(StorageError::CorruptRecord)?;
+                let node_id = u32::from_le_bytes(b[2..6].try_into().unwrap());
+                let clen = u16::from_le_bytes(b[6..8].try_into().unwrap()) as usize;
+                let c_end = 8usize
+                    .checked_add(clen)
+                    .ok_or(StorageError::CorruptRecord)?;
+                if b.len() < c_end + 2 {
+                    return Err(StorageError::CorruptRecord);
+                }
+                let client_addr = String::from_utf8(b[8..c_end].to_vec())
+                    .map_err(|_| StorageError::CorruptRecord)?;
+                let rlen = u16::from_le_bytes(b[c_end..c_end + 2].try_into().unwrap()) as usize;
+                let r_start = c_end + 2;
+                let r_end = r_start
+                    .checked_add(rlen)
+                    .ok_or(StorageError::CorruptRecord)?;
+                if b.len() != r_end {
+                    return Err(StorageError::CorruptRecord);
+                }
+                let raft_addr = String::from_utf8(b[r_start..r_end].to_vec())
+                    .map_err(|_| StorageError::CorruptRecord)?;
+                Self::ConfigChange {
+                    change_type,
+                    node_id,
+                    client_addr,
+                    raft_addr,
+                }
             }
             _ => return Err(StorageError::CorruptRecord),
         };
