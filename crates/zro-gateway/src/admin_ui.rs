@@ -24,6 +24,7 @@ use zro_client::{DeliveredMessage, PublishOptions, UpdateOptions, ZroClient};
 use zro_proto::{DeliveryCategory, UuidV7};
 use zro_router::MessageInspection;
 use zro_security::{AuthRateLimiter, AuthRateLimiterConfig};
+use zro_storage::StreamEntry;
 use zro_telemetry::BrokerMetrics;
 
 const INDEX_HTML: &str = include_str!("admin_ui.html");
@@ -44,6 +45,10 @@ struct UiConsumerSession {
 pub type MessagesProvider =
     Arc<dyn Fn(Option<&str>, usize) -> Vec<MessageInspection> + Send + Sync>;
 
+/// Callback returning historical messages replayed from the WORM StreamArchive.
+pub type ReplayProvider =
+    Arc<dyn Fn(Option<&str>, u64, u64, usize) -> Vec<StreamEntry> + Send + Sync>;
+
 /// Configuration for [`AdminUiServer`].
 pub struct AdminUiConfig {
     pub listen_addr: SocketAddr,
@@ -57,6 +62,7 @@ pub struct AdminUiConfig {
     pub health: Arc<AtomicBool>,
     pub subjects_provider: Arc<dyn Fn() -> Vec<(u32, String)> + Send + Sync>,
     pub messages_provider: MessagesProvider,
+    pub replay_provider: ReplayProvider,
     pub max_connections: usize,
 }
 
@@ -73,6 +79,7 @@ struct UiShared {
     health: Arc<AtomicBool>,
     subjects_provider: Arc<dyn Fn() -> Vec<(u32, String)> + Send + Sync>,
     messages_provider: MessagesProvider,
+    replay_provider: ReplayProvider,
     rate_limiter: AuthRateLimiter,
     consumer: Mutex<Option<UiConsumerSession>>,
     active_conns: AtomicUsize,
@@ -118,6 +125,7 @@ impl AdminUiServer {
             health: cfg.health,
             subjects_provider: cfg.subjects_provider,
             messages_provider: cfg.messages_provider,
+            replay_provider: cfg.replay_provider,
             rate_limiter: AuthRateLimiter::new(AuthRateLimiterConfig::default()),
             consumer: Mutex::new(None),
             active_conns: AtomicUsize::new(0),
@@ -298,6 +306,12 @@ fn handle_connection(mut stream: TcpStream, peer_ip: IpAddr, state: &UiShared) {
                 return;
             }
             handle_held(&mut stream, state);
+        }
+        ("GET", "/api/replay") => {
+            if !require_auth(&mut stream, peer_ip, &req, state) {
+                return;
+            }
+            handle_replay(&mut stream, &req, state);
         }
         _ => {
             let _ = write_response(
@@ -551,6 +565,67 @@ fn handle_messages(stream: &mut TcpStream, req: &HttpRequest, state: &UiShared) 
         );
     }
     let body = format!("{{\"count\":{},\"messages\":[{arr}]}}", items.len());
+    let _ = write_response(stream, 200, "application/json", body.as_bytes(), None);
+}
+
+fn handle_replay(stream: &mut TcpStream, req: &HttpRequest, state: &UiShared) {
+    let mut subject_filter: Option<String> = None;
+    let mut from_ts_ms: u64 = 0;
+    let mut to_ts_ms: u64 = 0;
+    let mut limit: usize = 100;
+    for pair in req.query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "subject" if !v.is_empty() => subject_filter = Some(url_decode(v)),
+                "from_ts" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        from_ts_ms = n;
+                    }
+                }
+                "to_ts" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        to_ts_ms = n;
+                    }
+                }
+                "limit" => {
+                    if let Ok(n) = v.parse::<usize>() {
+                        limit = n.clamp(1, 500);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let items = (state.replay_provider)(subject_filter.as_deref(), from_ts_ms, to_ts_ms, limit);
+    let mut arr = String::with_capacity(items.len() * 160);
+    for (i, m) in items.iter().enumerate() {
+        if i > 0 {
+            arr.push(',');
+        }
+        let cat_str = match m.category {
+            DeliveryCategory::Broadcast => "Broadcast".to_owned(),
+            DeliveryCategory::OneToOne => "1-to-1".to_owned(),
+            DeliveryCategory::MaxConsumers(n) => format!("MaxConsumers({n})"),
+        };
+        let preview = &m.payload[..m.payload.len().min(4096)];
+        let (payload_text, is_binary) = match std::str::from_utf8(preview) {
+            Ok(s) => (s.to_owned(), false),
+            Err(_) => (format!("0x{}", hex_encode(preview)), true),
+        };
+        let _ = write!(
+            arr,
+            "{{\"msg_uuid\":\"{}\",\"ts_ms\":{},\"subject\":\"{}\",\"category\":\"{}\",\"payload_len\":{},\"payload\":\"{}\",\"is_binary\":{}}}",
+            m.msg_uuid,
+            m.ts_ms,
+            json_escape(&m.subject),
+            json_escape(&cat_str),
+            m.payload.len(),
+            json_escape(&payload_text),
+            is_binary
+        );
+    }
+    let body = format!("{{\"count\":{},\"entries\":[{arr}]}}", items.len());
     let _ = write_response(stream, 200, "application/json", body.as_bytes(), None);
 }
 

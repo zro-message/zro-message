@@ -12,6 +12,7 @@ zro-client.workspace = true
 zro-proto = { workspace = true, features = ["uuidv7-gen"] }
 zro-router.workspace = true
 zro-security.workspace = true
+zro-storage.workspace = true
 zro-telemetry.workspace = true
 
 [dev-dependencies]

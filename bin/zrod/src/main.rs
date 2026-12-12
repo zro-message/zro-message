@@ -144,6 +144,18 @@ struct Args {
     #[arg(long = "conflate-pattern")]
     conflate_patterns: Vec<String>,
 
+    /// Opt-in subject wildcard patterns archived into the Immutable WORM Audit Log (repeatable, e.g. --retain-pattern "audit.>")
+    #[arg(long = "retain-pattern")]
+    retain_patterns: Vec<String>,
+
+    /// Maximum age of WORM audit archive segments in seconds (0 = unlimited; default: 7 days)
+    #[arg(long, default_value_t = 7 * 24 * 3600)]
+    retain_max_age_secs: u64,
+
+    /// Maximum total bytes for WORM audit archive segments (0 = unlimited; default: 1 GiB)
+    #[arg(long, default_value_t = 1024 * 1024 * 1024)]
+    retain_max_bytes: u64,
+
     /// Probe OS/kernel capabilities (io_uring, page-aligned slabs, CPU cores) and exit
     #[arg(long, default_value_t = false)]
     check: bool,
@@ -361,6 +373,9 @@ fn run() -> Result<(), String> {
         raft_secret,
         raft_snapshot_threshold: args.raft_snapshot_threshold,
         conflation_patterns: args.conflate_patterns,
+        retain_patterns: args.retain_patterns,
+        retain_max_age_secs: args.retain_max_age_secs,
+        retain_max_bytes: args.retain_max_bytes,
         security,
         ..BrokerConfig::default()
     })
@@ -447,6 +462,7 @@ fn run() -> Result<(), String> {
                 health: handle.health_flag(),
                 subjects_provider: handle.subjects_provider(),
                 messages_provider: handle.messages_provider(),
+                replay_provider: handle.replay_provider(),
                 max_connections: 64,
             })
             .map_err(|e| format!("failed to start Web Management UI on {addr}: {e}"))?;

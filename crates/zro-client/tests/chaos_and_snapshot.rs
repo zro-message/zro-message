@@ -658,3 +658,80 @@ fn conflation_mode_replaces_pending_and_survives_wal_recovery() {
     handle2.shutdown();
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+/// 6. Immutable WORM Audit Trail replays already-ACKed messages across full restart (`Feature #2`).
+#[test]
+fn worm_audit_log_replays_already_acked_messages_across_restart() {
+    let data_dir = unique_temp_dir("worm-audit");
+    let t_start = now_unix_ms().saturating_sub(1000);
+
+    // Boot #1: publish 15 durable messages on `audit.exec`, consume & ACK ALL 15.
+    let handle1 = BrokerServer::start(BrokerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        shards: 2,
+        pin_cores: false,
+        data_dir: Some(data_dir.clone()),
+        wal_sync: false,
+        retain_patterns: vec!["audit.>".to_owned()],
+        ..BrokerConfig::default()
+    })
+    .expect("start worm broker");
+    let addr1 = handle1.local_addr();
+
+    let mut sub = ZroClient::connect(addr1).expect("sub");
+    sub.subscribe("audit.exec", 128).expect("subscribe");
+    let mut pub_cli = ZroClient::connect(addr1).expect("pub");
+
+    let mut sent_ids = Vec::new();
+    for i in 0..15u32 {
+        let (id, _) = pub_cli
+            .publish_durable(
+                "audit.exec",
+                format!("fill-{i:02}").as_bytes(),
+                PublishOptions::one_to_one().with_crc(true),
+            )
+            .expect("pub audit");
+        sent_ids.push(id);
+        let msg = sub
+            .next_message(Some(Duration::from_secs(2)))
+            .expect("recv")
+            .expect("msg");
+        assert_eq!(msg.msg_uuid, id);
+        sub.ack(&msg).expect("ack");
+    }
+
+    drop(pub_cli);
+    drop(sub);
+    handle1.shutdown(); // flushes background `zro-stream-archive` cleanly!
+    let t_end = now_unix_ms().saturating_add(5000);
+
+    // Boot #2: restart broker from disk -> active queue is empty (all 15 were ACKed),
+    // yet WORM historical replay returns ALL 15 messages intact!
+    let handle2 = BrokerServer::start(BrokerConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        shards: 2,
+        pin_cores: false,
+        data_dir: Some(data_dir.clone()),
+        wal_sync: false,
+        retain_patterns: vec!["audit.>".to_owned()],
+        ..BrokerConfig::default()
+    })
+    .expect("restart worm broker");
+
+    let replayed = handle2.replay_messages(Some("audit.exec"), t_start, t_end, 100);
+    assert_eq!(
+        replayed.len(),
+        15,
+        "expected all 15 ACKed messages in WORM audit replay"
+    );
+    for (i, entry) in replayed.iter().enumerate() {
+        assert_eq!(entry.subject, "audit.exec");
+        assert_eq!(entry.payload, format!("fill-{i:02}").as_bytes());
+    }
+    let ids_replayed: HashSet<UuidV7> = replayed.iter().map(|e| e.msg_uuid).collect();
+    let ids_sent: HashSet<UuidV7> = sent_ids.into_iter().collect();
+    assert_eq!(ids_replayed, ids_sent);
+
+    handle2.shutdown();
+    let _ = fs::remove_dir_all(&data_dir);
+}

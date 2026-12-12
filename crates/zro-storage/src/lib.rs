@@ -11,10 +11,12 @@
 
 mod record;
 mod spill;
+mod stream_log;
 mod wal;
 
 pub use record::WalRecord;
 pub use spill::{MIN_SPILL_MAX_BYTES, SpillConfig, SpillRing};
+pub use stream_log::{StreamArchive, StreamArchiveConfig, StreamEntry};
 pub use wal::{RecoveryStats, ShardWal, SparseIndexEntry, WalConfig};
 
 use thiserror::Error;

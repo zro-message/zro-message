@@ -28,9 +28,11 @@ use rustc_hash::FxHashSet;
 use socket2::{Domain, Protocol, Socket, Type};
 use zro_cluster::{ClusterConfig, ClusterNode, ClusterOptions};
 use zro_mem::{CachePadded, ShardMesh};
-use zro_router::ShardRouter;
+use zro_router::{ShardRouter, SubjectFilter, subject_matches};
 use zro_security::{AuthRateLimiter, SecurityPolicy, TenantQuotaTracker};
-use zro_storage::{ShardWal, SpillRing, WalConfig, WalRecord};
+use zro_storage::{
+    ShardWal, SpillRing, StreamArchive, StreamArchiveConfig, StreamEntry, WalConfig, WalRecord,
+};
 use zro_telemetry::BrokerMetrics;
 
 use control::ControlPlane;
@@ -67,6 +69,12 @@ pub struct BrokerConfig {
     pub raft_snapshot_threshold: u64,
     /// Opt-in subject wildcard patterns using Last-Value / Conflation Mode (`Feature #4`).
     pub conflation_patterns: Vec<String>,
+    /// Opt-in subject wildcard patterns archived into the Immutable WORM Audit Log (`Feature #2`).
+    pub retain_patterns: Vec<String>,
+    /// Maximum age of archived WORM segments in seconds (`0` = unlimited; default: 7 days).
+    pub retain_max_age_secs: u64,
+    /// Maximum total bytes for archived WORM segments (`0` = unlimited; default: 1 GiB).
+    pub retain_max_bytes: u64,
     /// Authentication, Wildcard RBAC, and Multi-Tenant Rate Quota policy (default: open).
     pub security: SecurityPolicy,
 }
@@ -93,6 +101,9 @@ impl Default for BrokerConfig {
             raft_secret: None,
             raft_snapshot_threshold: 1_000,
             conflation_patterns: Vec::new(),
+            retain_patterns: Vec::new(),
+            retain_max_age_secs: 7 * 24 * 3600,
+            retain_max_bytes: 1024 * 1024 * 1024,
             security: SecurityPolicy::open(),
         }
     }
@@ -102,6 +113,10 @@ impl Default for BrokerConfig {
 pub type MessagesProvider =
     Arc<dyn Fn(Option<&str>, usize) -> Vec<zro_router::MessageInspection> + Send + Sync>;
 
+/// Callback returning historical messages replayed from the WORM StreamArchive (`Feature #2`).
+pub type ReplayProvider =
+    Arc<dyn Fn(Option<&str>, u64, u64, usize) -> Vec<StreamEntry> + Send + Sync>;
+
 /// Runtime handle to a running multi-shard `zromessage` broker.
 /// Shuts down cleanly and joins all shard threads on [`shutdown`](Self::shutdown) or `Drop`.
 pub struct BrokerHandle {
@@ -110,6 +125,7 @@ pub struct BrokerHandle {
     shards: usize,
     cluster: Option<Arc<ClusterNode>>,
     control: Arc<ControlPlane>,
+    stream_archive: Option<Arc<Mutex<StreamArchive>>>,
     metrics: Arc<BrokerMetrics>,
     health: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
@@ -180,6 +196,45 @@ impl BrokerHandle {
             merged.sort_unstable_by_key(|m| m.msg_uuid);
             merged.truncate(cap);
             merged
+        })
+    }
+
+    /// Replay historical archived messages from the WORM StreamArchive (`Feature #2`).
+    pub fn replay_messages(
+        &self,
+        subject_pattern: Option<&str>,
+        from_ts_ms: u64,
+        to_ts_ms: u64,
+        limit: usize,
+    ) -> Vec<StreamEntry> {
+        let Some(ref arch) = self.stream_archive else {
+            return Vec::new();
+        };
+        let filter = subject_pattern.map(str::trim).filter(|s| !s.is_empty());
+        let guard = arch.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .replay(from_ts_ms, to_ts_ms, limit, |subj| match filter {
+                Some(pat) => subj == pat || subject_matches(pat, subj),
+                None => true,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Return a cloneable read-only historical replay closure for admin/UI servers.
+    pub fn replay_provider(&self) -> ReplayProvider {
+        let arch_opt = self.stream_archive.clone();
+        Arc::new(move |subject_pattern, from_ts_ms, to_ts_ms, limit| {
+            let Some(ref arch) = arch_opt else {
+                return Vec::new();
+            };
+            let filter = subject_pattern.map(str::trim).filter(|s| !s.is_empty());
+            let guard = arch.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .replay(from_ts_ms, to_ts_ms, limit, |subj| match filter {
+                    Some(pat) => subj == pat || subject_matches(pat, subj),
+                    None => true,
+                })
+                .unwrap_or_default()
         })
     }
 
@@ -439,6 +494,30 @@ impl BrokerServer {
         let snapshot_tracker = Arc::new(Mutex::new(snapshot::PartitionSnapshotTracker::new(
             config.raft_snapshot_threshold,
         )));
+        let retain_filters: Arc<Vec<SubjectFilter>> = Arc::new(
+            config
+                .retain_patterns
+                .iter()
+                .filter_map(|p| SubjectFilter::try_parse(p))
+                .collect(),
+        );
+        let (stream_archive, archive_tx_opt, archive_rx_opt) = if !retain_filters.is_empty()
+            && let Some(ref root) = config.data_dir
+        {
+            let arch = StreamArchive::open(StreamArchiveConfig {
+                dir: root.join("audit-stream"),
+                segment_bytes: 32 * 1024 * 1024,
+                max_age_ms: config.retain_max_age_secs.saturating_mul(1000),
+                max_bytes: config.retain_max_bytes,
+                sync_on_flush: config.wal_sync,
+            })
+            .map_err(|e| io::Error::other(e.to_string()))?;
+            let (tx, rx) = mpsc::sync_channel::<StreamEntry>(4096);
+            (Some(Arc::new(Mutex::new(arch))), Some(tx), Some(rx))
+        } else {
+            (None, None, None)
+        };
+
         let (compact_tx, compact_rx) = mpsc::sync_channel::<(u16, u64, Vec<u8>)>(128);
         let (ack_batch_tx_opt, ack_batch_rx_opt) = if config.cluster.is_some() {
             let (tx, rx) = mpsc::sync_channel::<(String, WalRecord)>(256);
@@ -668,6 +747,8 @@ impl BrokerServer {
             let ack_wait_ms = config.ack_wait_ms;
             let cluster_cl = cluster.clone();
             let ack_tx_cl = ack_batch_tx_opt.clone();
+            let archive_tx_cl = archive_tx_opt.clone();
+            let retain_filters_cl = Arc::clone(&retain_filters);
             let metrics_cl = Arc::clone(&metrics);
             let security_cl = Arc::clone(&security);
             let quota_cl = Arc::clone(&quota_tracker);
@@ -696,6 +777,8 @@ impl BrokerServer {
                         ack_wait_ms,
                         cluster_cl,
                         ack_tx_cl,
+                        archive_tx_cl,
+                        retain_filters_cl,
                         metrics_cl,
                         security_cl,
                         quota_cl,
@@ -741,6 +824,42 @@ impl BrokerServer {
         }
 
         drop(ack_batch_tx_opt);
+        drop(archive_tx_opt);
+
+        if let (Some(arch), Some(archive_rx)) = (stream_archive.clone(), archive_rx_opt) {
+            let arch_shut = Arc::clone(&shutdown_flag);
+            let arch_handle = thread::Builder::new()
+                .name("zro-stream-archive".to_owned())
+                .spawn(move || {
+                    while !arch_shut.load(Ordering::Relaxed) {
+                        match archive_rx.recv_timeout(Duration::from_millis(25)) {
+                            Ok(first) => {
+                                let now_ms = now_unix_ms();
+                                let mut guard = arch.lock().unwrap_or_else(|e| e.into_inner());
+                                let _ = guard.append(&first, now_ms);
+                                while let Ok(next) = archive_rx.try_recv() {
+                                    let _ = guard.append(&next, now_ms);
+                                }
+                                let _ = guard.flush();
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    // Final drain on clean shutdown so no queued audit records are lost.
+                    let now_ms = now_unix_ms();
+                    let mut guard = arch.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut drained = false;
+                    while let Ok(next) = archive_rx.try_recv() {
+                        let _ = guard.append(&next, now_ms);
+                        drained = true;
+                    }
+                    if drained {
+                        let _ = guard.flush();
+                    }
+                })?;
+            threads.push(arch_handle);
+        }
 
         if let Some(ref node) = cluster {
             if let Some(ack_batch_rx) = ack_batch_rx_opt {
@@ -797,6 +916,7 @@ impl BrokerServer {
             shards: num_shards,
             cluster,
             control,
+            stream_archive,
             metrics,
             health,
             shutdown_flag,

@@ -24,6 +24,7 @@
 - **Slow-Consumer Isolation & Reliability**
   - Per-consumer credit-based flow control backed by a bounded circular `SpillRing` on disk so slow consumers never stall healthy subscribers or exhaust broker memory.
   - Opt-in **Last-Value / Conflation Mode** (`--conflate-pattern`) with Broadcast Last-Value Cache (LVC) — replaces superseded pending messages in `O(1)` so state-snapshot feeds never build stale backlogs.
+  - Opt-in **Immutable WORM Audit Log & Historical Replay** (`--retain-pattern`, `--retain-max-age-secs`, `--retain-max-bytes`) — chained CRC32C archive segments with `UUIDv7` sparse time-range replay (`from_ts..to_ts`) accessible off hot-path and in the Web Console.
   - Per-message `ACK`, `NACK` (immediate or delayed retry), configurable ACK timeout redelivery (`--ack-wait-ms`), and `TERM` → Declarative Dead-Letter Subjects (`dlq.<subject>`).
 
 - **Security, Observability, Management UI & Edge Gateways**

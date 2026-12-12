@@ -12,9 +12,11 @@ use zro_proto::{
     FrameView, HEADER_LEN, MAX_SUBJECT_LEN, MAX_WIRE_FRAME_LEN, Opcode, ProtoError, UpdateAckInfo,
     UpdateMask, UuidV7, encode_frame_with_raw_ext,
 };
-use zro_router::{DeliveryAction, NackOutcome, PublishOutcome, ShardRouter, SubscriberKey};
+use zro_router::{
+    DeliveryAction, NackOutcome, PublishOutcome, ShardRouter, SubjectFilter, SubscriberKey,
+};
 use zro_security::{AuthAction, AuthRateLimiter, SecurityPolicy, TenantId, TenantQuotaTracker};
-use zro_storage::{ShardWal, SpillConfig, SpillRing, WalRecord};
+use zro_storage::{ShardWal, SpillConfig, SpillRing, StreamEntry, WalRecord};
 use zro_telemetry::BrokerMetrics;
 
 use crate::ShardWaker;
@@ -182,6 +184,9 @@ pub(crate) struct ShardContext {
     ack_batch_tx: Option<std::sync::mpsc::SyncSender<(String, WalRecord)>>,
     pending_raft_acks: FxHashMap<u32, Vec<UuidV7>>,
     last_ack_batch_flush_ms: u64,
+    archive_tx: Option<std::sync::mpsc::SyncSender<StreamEntry>>,
+    retain_filters: Arc<Vec<SubjectFilter>>,
+    retained_subjects: Vec<Option<bool>>,
 
     control_cursor: u64,
     control_scratch: Vec<ControlEvent>,
@@ -205,6 +210,8 @@ impl ShardContext {
         ack_wait_ms: u64,
         cluster: Option<Arc<ClusterNode>>,
         ack_batch_tx: Option<std::sync::mpsc::SyncSender<(String, WalRecord)>>,
+        archive_tx: Option<std::sync::mpsc::SyncSender<StreamEntry>>,
+        retain_filters: Arc<Vec<SubjectFilter>>,
         metrics: Arc<BrokerMetrics>,
         security: Arc<SecurityPolicy>,
         quota_tracker: Arc<TenantQuotaTracker>,
@@ -243,6 +250,9 @@ impl ShardContext {
             ack_batch_tx,
             pending_raft_acks: FxHashMap::default(),
             last_ack_batch_flush_ms: now_unix_ms(),
+            archive_tx,
+            retain_filters,
+            retained_subjects: Vec::new(),
             control_cursor: 0,
             control_scratch: Vec::with_capacity(64),
             mesh_scratch: Vec::with_capacity(128),
@@ -1603,6 +1613,12 @@ impl ShardContext {
         }
 
         self.delivery_scratch.clear();
+        let archive_payload = if self.archive_tx.is_some() && self.is_retained_subject(subject_id) {
+            Some(payload.as_slice().to_vec())
+        } else {
+            None
+        };
+
         let outcome = self.router.publish_with_ext(
             subject_id,
             msg_uuid,
@@ -1614,6 +1630,23 @@ impl ShardContext {
             now_ms,
             &mut self.delivery_scratch,
         );
+
+        if let (Some(tx), Some(pbytes)) = (&self.archive_tx, archive_payload)
+            && !matches!(
+                outcome,
+                PublishOutcome::DuplicateIgnored | PublishOutcome::RejectedCapacity
+            )
+            && let Some(subj_name) = self.router.subject_name(subject_id)
+        {
+            let _ = tx.try_send(StreamEntry {
+                msg_uuid,
+                ts_ms: msg_uuid.timestamp_ms(),
+                subject: subj_name.to_owned(),
+                category,
+                flags,
+                payload: pbytes,
+            });
+        }
 
         if let PublishOutcome::Conflated { replaced_uuid } = outcome {
             self.metrics
@@ -1903,6 +1936,25 @@ impl ShardContext {
             subj_name.to_owned(),
             WalRecord::AckBatch { subject_id, uuids },
         ));
+    }
+
+    fn is_retained_subject(&mut self, subject_id: u32) -> bool {
+        if self.retain_filters.is_empty() {
+            return false;
+        }
+        let idx = subject_id as usize;
+        if let Some(Some(cached)) = self.retained_subjects.get(idx) {
+            return *cached;
+        }
+        let Some(name) = self.router.subject_name(subject_id) else {
+            return false;
+        };
+        let matched = self.retain_filters.iter().any(|f| f.matches(name));
+        if self.retained_subjects.len() <= idx {
+            self.retained_subjects.resize(idx + 1, None);
+        }
+        self.retained_subjects[idx] = Some(matched);
+        matched
     }
 
     fn flush_all_raft_ack_batches(&mut self, now_ms: u64) {

@@ -1184,6 +1184,7 @@ dependencies = [
  "zro-router",
  "zro-runtime",
  "zro-security",
+ "zro-storage",
  "zro-telemetry",
 ]
 

@@ -328,6 +328,7 @@
     <button id="tab-messages" onclick="switchTab('messages')"><svg class="ic" aria-hidden="true"><use href="#i-mail"/></svg>Messages <span id="tc-msgs" class="tab-count">0</span></button>
     <button id="tab-ack" onclick="switchTab('ack')"><svg class="ic" aria-hidden="true"><use href="#i-inbox"/></svg>Consume &amp; ACK <span id="tc-held" class="tab-count orange">0</span></button>
     <button id="tab-publish" onclick="switchTab('publish')"><svg class="ic" aria-hidden="true"><use href="#i-send"/></svg>Publish</button>
+    <button id="tab-replay" onclick="switchTab('replay')"><svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg>Audit Replay</button>
   </nav>
 
   <main>
@@ -558,6 +559,55 @@
         </div>
       </div>
     </section>
+
+    <!-- TAB 5: IMMUTABLE AUDIT TRAIL & HISTORICAL REPLAY (WORM) -->
+    <section id="view-replay" class="hidden">
+      <div class="card">
+        <h3>
+          <span class="h-title"><svg class="ic" aria-hidden="true"><use href="#i-clock"/></svg>Historical Audit Replay (WORM Log)</span>
+          <span class="muted">Requires --retain-pattern &amp; --data-dir</span>
+        </h3>
+        <div class="row" style="margin-bottom:10px;">
+          <div>
+            <label>Subject / wildcard</label>
+            <input id="rep-subj" placeholder="e.g. audit.> (blank = all)">
+          </div>
+          <div>
+            <label>From date/time (optional)</label>
+            <input id="rep-from" type="datetime-local">
+          </div>
+          <div>
+            <label>To date/time (optional)</label>
+            <input id="rep-to" type="datetime-local">
+          </div>
+          <div style="max-width:110px;">
+            <label>Limit</label>
+            <input id="rep-limit" type="number" min="1" max="500" value="100">
+          </div>
+        </div>
+        <div class="actions" style="margin-bottom:12px;">
+          <button onclick="doReplay()">Query Audit Log</button>
+          <span id="rep-meta" class="muted"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>UUIDv7</th>
+                <th>Subject</th>
+                <th>Category</th>
+                <th>Size</th>
+                <th>Payload</th>
+                <th>Read</th>
+              </tr>
+            </thead>
+            <tbody id="rep-rows"><tr><td colspan="7" class="empty">Click "Query Audit Log" to replay retained historical messages (including ACKed messages).</td></tr></tbody>
+          </table>
+        </div>
+        <div id="rep-reader" class="out hidden" style="margin-top:12px;"></div>
+      </div>
+    </section>
   </main>
 </div>
 
@@ -594,12 +644,13 @@ function fmtUptime(secs) {
 
 function switchTab(name) {
   currentTab = name;
-  for (const t of ['overview', 'messages', 'ack', 'publish']) {
+  for (const t of ['overview', 'messages', 'ack', 'publish', 'replay']) {
     document.getElementById('tab-' + t).classList.toggle('active', t === name);
     document.getElementById('view-' + t).classList.toggle('hidden', t !== name);
   }
   if (name === 'messages') refreshMessages();
   if (name === 'ack') refreshHeld();
+  if (name === 'replay') doReplay();
 }
 
 function openSubject(name, targetTab = 'messages') {
@@ -886,6 +937,52 @@ async function doUpdate(immediate) {
   const { data } = await api('/api/update', { method: 'POST', body: JSON.stringify(body) });
   document.getElementById('mut-out').textContent = JSON.stringify(data, null, 2);
   refreshAll();
+}
+
+let lastReplay = [];
+
+async function doReplay() {
+  try {
+    const subj = document.getElementById('rep-subj').value.trim();
+    const fromMs = dtToEpochMs('rep-from');
+    const toMs = dtToEpochMs('rep-to');
+    const limit = parseInt(document.getElementById('rep-limit').value || '100', 10);
+    const params = new URLSearchParams();
+    if (subj) params.set('subject', subj);
+    if (fromMs > 0) params.set('from_ts', String(fromMs));
+    if (toMs > 0) params.set('to_ts', String(toMs));
+    params.set('limit', String(limit));
+    const { ok, data } = await api('/api/replay?' + params.toString());
+    if (!ok) return;
+    lastReplay = data.entries || [];
+    document.getElementById('rep-meta').textContent = `${lastReplay.length} record(s) found`;
+    const tbody = document.getElementById('rep-rows');
+    if (lastReplay.length === 0) {
+      tbody.innerHTML = emptyRow(7, 'clock', 'No archived messages found for this filter.');
+      return;
+    }
+    tbody.innerHTML = lastReplay.map((m, idx) => {
+      const dt = new Date(m.ts_ms).toLocaleString();
+      const preview = m.payload.length > 44 ? m.payload.slice(0, 44) + '...' : m.payload;
+      return `<tr>
+        <td class="mono">${esc(dt)}</td>
+        <td class="mono">${esc(m.msg_uuid)}</td>
+        <td class="mono">${esc(m.subject)}</td>
+        <td>${esc(m.category)}</td>
+        <td class="mono">${m.payload_len} B</td>
+        <td class="mono">${esc(preview)}</td>
+        <td><button class="secondary sm" onclick="readReplay(${idx})">Read</button></td>
+      </tr>`;
+    }).join('');
+  } catch {}
+}
+
+function readReplay(idx) {
+  const m = lastReplay[idx];
+  if (!m) return;
+  const el = document.getElementById('rep-reader');
+  el.classList.remove('hidden');
+  el.textContent = `Timestamp: ${new Date(m.ts_ms).toISOString()}\nUUIDv7   : ${m.msg_uuid}\nSubject  : ${m.subject}\nCategory : ${m.category} | Size: ${m.payload_len} B\n\nPayload:\n${m.payload}`;
 }
 
 function esc(s) {

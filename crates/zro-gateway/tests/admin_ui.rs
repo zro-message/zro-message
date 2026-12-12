@@ -60,6 +60,7 @@ fn admin_ui_refuses_empty_password() {
         health: broker.health_flag(),
         subjects_provider: broker.subjects_provider(),
         messages_provider: broker.messages_provider(),
+        replay_provider: broker.replay_provider(),
         max_connections: 16,
     });
     assert!(err.is_err(), "empty password must be rejected");
@@ -88,6 +89,7 @@ fn admin_ui_auth_cookie_basic_and_publish_update_cancel_e2e() {
         health: broker.health_flag(),
         subjects_provider: broker.subjects_provider(),
         messages_provider: broker.messages_provider(),
+        replay_provider: broker.replay_provider(),
         max_connections: 32,
     })
     .expect("start admin ui");
