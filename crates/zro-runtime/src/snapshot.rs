@@ -189,6 +189,11 @@ impl PartitionMirror {
             WalRecord::Ack { msg_uuid } => {
                 self.active_msgs.remove(msg_uuid);
             }
+            WalRecord::AckBatch { uuids, .. } => {
+                for u in uuids {
+                    self.active_msgs.remove(u);
+                }
+            }
             WalRecord::AckConsumer {
                 msg_uuid,
                 completed,

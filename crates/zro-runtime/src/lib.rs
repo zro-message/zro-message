@@ -437,6 +437,12 @@ impl BrokerServer {
             config.raft_snapshot_threshold,
         )));
         let (compact_tx, compact_rx) = mpsc::sync_channel::<(u16, u64, Vec<u8>)>(128);
+        let (ack_batch_tx_opt, ack_batch_rx_opt) = if config.cluster.is_some() {
+            let (tx, rx) = mpsc::sync_channel::<(String, WalRecord)>(256);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
 
         let cluster = if let Some(cluster_cfg) = config.cluster {
             let ctrl_cb = Arc::clone(&control);
@@ -655,6 +661,7 @@ impl BrokerServer {
             let spill_max = config.spill_max_bytes_per_sub;
             let ack_wait_ms = config.ack_wait_ms;
             let cluster_cl = cluster.clone();
+            let ack_tx_cl = ack_batch_tx_opt.clone();
             let metrics_cl = Arc::clone(&metrics);
             let security_cl = Arc::clone(&security);
             let quota_cl = Arc::clone(&quota_tracker);
@@ -682,6 +689,7 @@ impl BrokerServer {
                         spill_max,
                         ack_wait_ms,
                         cluster_cl,
+                        ack_tx_cl,
                         metrics_cl,
                         security_cl,
                         quota_cl,
@@ -726,7 +734,32 @@ impl BrokerServer {
             }
         }
 
+        drop(ack_batch_tx_opt);
+
         if let Some(ref node) = cluster {
+            if let Some(ack_batch_rx) = ack_batch_rx_opt {
+                let ack_node = Arc::downgrade(node);
+                let ack_shut = Arc::clone(&shutdown_flag);
+                let ack_handle = thread::Builder::new()
+                    .name("zro-raft-ack".to_owned())
+                    .spawn(move || {
+                        while !ack_shut.load(Ordering::Relaxed) {
+                            match ack_batch_rx.recv_timeout(Duration::from_millis(25)) {
+                                Ok((subj, rec)) => {
+                                    if let Some(n) = ack_node.upgrade() {
+                                        // Non-blocking best-effort batched ACK replication;
+                                        // NotLeader/transient errors are safely absorbed by UUIDv7 idempotency.
+                                        let _ = n.propose_quorum(&subj, rec);
+                                    }
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    })?;
+                threads.push(ack_handle);
+            }
+
             let compact_node = Arc::downgrade(node);
             let compact_shut = Arc::clone(&shutdown_flag);
             let compact_handle = thread::Builder::new()

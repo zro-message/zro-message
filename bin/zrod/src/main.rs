@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
-use zro_cluster::{ClusterConfig, ClusterPeer};
+use zro_cluster::{ClusterConfig, ClusterPeer, RaftTimings};
 use zro_gateway::{
     AdminUiConfig, AdminUiServer, MqttGateway, MqttGatewayConfig, NatsGateway, NatsGatewayConfig,
 };
@@ -79,6 +79,22 @@ struct Args {
     /// Committed Raft entries per partition before taking a state-machine snapshot & compacting (0 disables)
     #[arg(long, default_value_t = 1_000)]
     raft_snapshot_threshold: u64,
+
+    /// Raft leader heartbeat interval in ms (default: 40 for LAN; use 200-300 for cross-region WAN)
+    #[arg(long)]
+    raft_heartbeat_ms: Option<u64>,
+
+    /// Raft minimum election timeout in ms (default: 180 for LAN; use 1000-1500 for cross-region WAN)
+    #[arg(long)]
+    raft_election_min_ms: Option<u64>,
+
+    /// Raft maximum election timeout in ms (default: 320 for LAN; use 2000-2500 for cross-region WAN)
+    #[arg(long)]
+    raft_election_max_ms: Option<u64>,
+
+    /// Raft leader lease duration in ms (must be < --raft-election-min-ms; auto-derived if omitted)
+    #[arg(long)]
+    raft_lease_ms: Option<u64>,
 
     /// Optional Prometheus `/metrics` & `/healthz` HTTP listen address (e.g. 127.0.0.1:9100)
     #[arg(long)]
@@ -207,13 +223,29 @@ fn run() -> Result<(), String> {
                     raft_addr: parts[2].to_owned(),
                 });
             }
+            let mut timings = RaftTimings::default();
+            if let Some(hb) = args.raft_heartbeat_ms {
+                timings.heartbeat_interval_ms = hb;
+            }
+            if let Some(emin) = args.raft_election_min_ms {
+                timings.election_timeout_min_ms = emin;
+                if args.raft_lease_ms.is_none() {
+                    timings.leader_lease_ms = (emin * 8 / 10).max(1);
+                }
+            }
+            if let Some(emax) = args.raft_election_max_ms {
+                timings.election_timeout_max_ms = emax;
+            }
+            if let Some(lease) = args.raft_lease_ms {
+                timings.leader_lease_ms = lease;
+            }
             let cfg = ClusterConfig {
                 self_id,
                 peers,
                 num_partitions: args.partitions,
                 data_dir: args.data_dir.clone(),
                 wal_sync: !args.no_wal_sync,
-                timings: Default::default(),
+                timings,
             };
             cfg.validate()
                 .map_err(|e| format!("invalid cluster config: {e}"))?;

@@ -430,3 +430,138 @@ fn sustained_soak_bounded_wal_gc_and_zero_drops() {
     handle.shutdown();
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+/// 4. Batched async replicated ACK prevents redelivery storm on 3-node Leader failover (`Feature #1A`).
+#[test]
+fn batched_replicated_ack_prevents_redelivery_storm_on_failover() {
+    let root = unique_temp_dir("batched-ack-failover");
+    let peers: Vec<ClusterPeer> = (1..=3u32)
+        .map(|node_id| ClusterPeer {
+            node_id,
+            client_addr: format!("127.0.0.1:{}", free_port()),
+            raft_addr: format!("127.0.0.1:{}", free_port()),
+        })
+        .collect();
+
+    let mut brokers: Vec<Option<_>> = peers
+        .iter()
+        .map(|p| {
+            Some(
+                BrokerServer::start(BrokerConfig {
+                    listen_addr: p.client_addr.parse().unwrap(),
+                    shards: 2,
+                    pin_cores: false,
+                    data_dir: Some(root.join(format!("node-{}", p.node_id))),
+                    wal_sync: false,
+                    cluster: Some(ClusterConfig {
+                        self_id: p.node_id,
+                        peers: peers.to_vec(),
+                        num_partitions: 4,
+                        data_dir: Some(root.join(format!("node-{}", p.node_id))),
+                        wal_sync: false,
+                        timings: Default::default(),
+                    }),
+                    ..BrokerConfig::default()
+                })
+                .expect("start node"),
+            )
+        })
+        .collect();
+
+    let seed_strs: Vec<String> = peers.iter().map(|p| p.client_addr.clone()).collect();
+    let seed0: SocketAddr = seed_strs[0].parse().unwrap();
+
+    // Wait for leader election on all 4 partitions.
+    let dl = Instant::now() + Duration::from_secs(5);
+    let topo = loop {
+        if let Ok(mut c) = ZroClient::connect(seed0)
+            && let Ok(t) = c.cluster_topology()
+            && t.partitions.len() == 4
+            && t.partitions.iter().all(|p| p.1 != 0)
+        {
+            break t;
+        }
+        assert!(Instant::now() < dl, "cluster did not elect leaders");
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let subj = "ackbatch.orders";
+    let pid = zro_cluster::partition_for_subject(subj, 4);
+    let (old_leader_id, old_leader_addr) = topo.leader_for(pid).expect("leader for subject");
+
+    // Subscribe consumer on the current Leader and publish + consume + ACK 20 Quorum messages!
+    let mut sub = ZroClient::connect(old_leader_addr).expect("sub on leader");
+    sub.subscribe(subj, 1024).expect("subscribe");
+
+    let mut cc = ZroClusterClient::connect(&seed_strs).expect("connect cluster");
+    for i in 0..20u32 {
+        let (id, _) = cc
+            .publish_quorum(
+                subj,
+                format!("acked-order-{i}").as_bytes(),
+                PublishOptions::one_to_one().with_crc(true),
+            )
+            .expect("publish quorum");
+        let msg = sub
+            .next_message(Some(Duration::from_secs(2)))
+            .expect("recv")
+            .expect("msg");
+        assert_eq!(msg.msg_uuid, id);
+        sub.ack(&msg).expect("ack on leader");
+    }
+
+    // Wait >150ms for the 50ms batched async Raft ACK replication to commit across Followers!
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Kill the old Leader node to trigger failover!
+    drop(sub);
+    drop(cc);
+    let kill_idx = (old_leader_id - 1) as usize;
+    if let Some(b) = brokers[kill_idx].take() {
+        b.shutdown();
+    }
+
+    // Wait for a surviving Follower to become the new Leader for `pid`.
+    let survivor_addr: SocketAddr = peers
+        .iter()
+        .find(|p| p.node_id != old_leader_id)
+        .unwrap()
+        .client_addr
+        .parse()
+        .unwrap();
+
+    let dl = Instant::now() + Duration::from_secs(5);
+    let new_leader_addr = loop {
+        if let Ok(mut c) = ZroClient::connect(survivor_addr)
+            && let Ok(t) = c.cluster_topology()
+            && let Some((lid, addr)) = t.leader_for(pid)
+            && lid != old_leader_id
+        {
+            break addr.to_owned();
+        }
+        assert!(
+            Instant::now() < dl,
+            "new leader did not emerge after failover"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    };
+
+    // Subscribe a fresh consumer on the NEW Leader: ZERO of the 20 already-ACKed messages should redeliver!
+    let mut sub_after = ZroClient::connect(&new_leader_addr).expect("sub on new leader");
+    sub_after
+        .subscribe(subj, 1024)
+        .expect("subscribe after failover");
+    let unexpected = sub_after
+        .next_message(Some(Duration::from_millis(200)))
+        .expect("check no redelivery");
+    assert!(
+        unexpected.is_none(),
+        "already-ACKed message was unexpectedly redelivered after failover: {unexpected:?}"
+    );
+
+    drop(sub_after);
+    for b in brokers.into_iter().flatten() {
+        b.shutdown();
+    }
+    let _ = fs::remove_dir_all(&root);
+}

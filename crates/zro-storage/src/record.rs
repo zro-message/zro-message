@@ -12,6 +12,7 @@ const REC_DEAD_LETTER: u8 = 7;
 const REC_DELIVERED_TO: u8 = 8;
 const REC_ACK_CONSUMER: u8 = 9;
 const REC_PUBLISH_EXT: u8 = 10;
+const REC_ACK_BATCH: u8 = 11;
 
 /// Append-only WAL record types persisted sequentially into [`crate::ShardWal`].
 ///
@@ -90,6 +91,12 @@ pub enum WalRecord {
         conn_id: u32,
         sub_id: u32,
         completed: bool,
+    },
+    /// Batched async replicated ACKs for a subject (`Feature #1A`), preventing redelivery
+    /// storms on Multi-Raft leader failover with zero hot-path latency penalty.
+    AckBatch {
+        subject_id: u32,
+        uuids: Vec<UuidV7>,
     },
 }
 
@@ -263,6 +270,18 @@ impl WalRecord {
                 dst.extend_from_slice(&conn_id.to_le_bytes());
                 dst.extend_from_slice(&sub_id.to_le_bytes());
                 dst.push(u8::from(*completed));
+            }
+            Self::AckBatch { subject_id, uuids } => {
+                let Ok(cnt) = u32::try_from(uuids.len()) else {
+                    dst.truncate(len_pos);
+                    return Err(StorageError::CorruptRecord);
+                };
+                dst.push(REC_ACK_BATCH);
+                dst.extend_from_slice(&subject_id.to_le_bytes());
+                dst.extend_from_slice(&cnt.to_le_bytes());
+                for u in uuids {
+                    dst.extend_from_slice(u.as_bytes());
+                }
             }
         }
 
@@ -503,6 +522,29 @@ impl WalRecord {
                     completed,
                 }
             }
+            REC_ACK_BATCH => {
+                if b.len() < 9 {
+                    return Err(StorageError::CorruptRecord);
+                }
+                let subject_id = u32::from_le_bytes(b[1..5].try_into().unwrap());
+                let cnt = u32::from_le_bytes(b[5..9].try_into().unwrap()) as usize;
+                let expected = cnt
+                    .checked_mul(16)
+                    .and_then(|n| n.checked_add(9))
+                    .ok_or(StorageError::CorruptRecord)?;
+                if b.len() != expected {
+                    return Err(StorageError::CorruptRecord);
+                }
+                let mut uuids = Vec::with_capacity(cnt);
+                let mut pos = 9;
+                for _ in 0..cnt {
+                    let u = UuidV7::from_bytes(b[pos..pos + 16].try_into().unwrap())
+                        .map_err(|_| StorageError::CorruptRecord)?;
+                    uuids.push(u);
+                    pos += 16;
+                }
+                Self::AckBatch { subject_id, uuids }
+            }
             _ => return Err(StorageError::CorruptRecord),
         };
 
@@ -525,6 +567,26 @@ mod tests {
 
     fn mk_uuid(seq: u16) -> UuidV7 {
         UuidV7::from_parts(1_760_000_000_000 + seq as u64, seq, 0xBEEF).unwrap()
+    }
+
+    #[test]
+    fn ack_batch_roundtrip_and_bounds_check() {
+        let rec = WalRecord::AckBatch {
+            subject_id: 42,
+            uuids: vec![mk_uuid(1), mk_uuid(2), mk_uuid(3)],
+        };
+        let mut buf = Vec::new();
+        rec.try_encode_into(&mut buf).expect("encode ack batch");
+        let (dec, consumed) = WalRecord::decode(&buf).expect("decode ack batch");
+        assert_eq!(consumed, buf.len());
+        assert_eq!(dec, rec);
+
+        // Corrupt count -> rejected without OOM
+        buf[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            WalRecord::decode(&buf),
+            Err(StorageError::CorruptRecord)
+        ));
     }
 
     #[test]

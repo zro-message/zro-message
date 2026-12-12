@@ -54,6 +54,7 @@ pub(crate) enum InterShardMsg {
         payload: Option<SharedBuf>,
     },
     RouteAck {
+        subject_id: u32,
         msg_uuid: UuidV7,
         sub_key: SubscriberKey,
     },
@@ -137,7 +138,8 @@ pub(crate) fn wal_record_subject_id(rec: &WalRecord) -> Option<u32> {
         WalRecord::Publish { subject_id, .. }
         | WalRecord::PublishExt { subject_id, .. }
         | WalRecord::Update { subject_id, .. }
-        | WalRecord::Cancel { subject_id, .. } => Some(*subject_id),
+        | WalRecord::Cancel { subject_id, .. }
+        | WalRecord::AckBatch { subject_id, .. } => Some(*subject_id),
         WalRecord::SubjectReg { .. }
         | WalRecord::Delivered { .. }
         | WalRecord::DeliveredTo { .. }
@@ -177,6 +179,9 @@ pub(crate) struct ShardContext {
 
     ack_wait_ms: u64,
     last_ack_sweep_ms: u64,
+    ack_batch_tx: Option<std::sync::mpsc::SyncSender<(String, WalRecord)>>,
+    pending_raft_acks: FxHashMap<u32, Vec<UuidV7>>,
+    last_ack_batch_flush_ms: u64,
 
     control_cursor: u64,
     control_scratch: Vec<ControlEvent>,
@@ -199,6 +204,7 @@ impl ShardContext {
         spill_max_bytes: u64,
         ack_wait_ms: u64,
         cluster: Option<Arc<ClusterNode>>,
+        ack_batch_tx: Option<std::sync::mpsc::SyncSender<(String, WalRecord)>>,
         metrics: Arc<BrokerMetrics>,
         security: Arc<SecurityPolicy>,
         quota_tracker: Arc<TenantQuotaTracker>,
@@ -234,6 +240,9 @@ impl ShardContext {
             spill_rings: FxHashMap::default(),
             ack_wait_ms,
             last_ack_sweep_ms: now_unix_ms(),
+            ack_batch_tx,
+            pending_raft_acks: FxHashMap::default(),
+            last_ack_batch_flush_ms: now_unix_ms(),
             control_cursor: 0,
             control_scratch: Vec::with_capacity(64),
             mesh_scratch: Vec::with_capacity(128),
@@ -629,6 +638,12 @@ impl ShardContext {
         self.flush_mesh_overflow();
         let now_ms = now_unix_ms();
 
+        if !self.pending_raft_acks.is_empty()
+            && now_ms.saturating_sub(self.last_ack_batch_flush_ms) >= 50
+        {
+            self.flush_all_raft_ack_batches(now_ms);
+        }
+
         let do_wheel = self.router.scheduled_count() > 0;
         let sweep_interval = if self.ack_wait_ms > 0 {
             (self.ack_wait_ms / 4).clamp(50, 1000)
@@ -745,8 +760,12 @@ impl ShardContext {
                             local_writes,
                         );
                     }
-                    InterShardMsg::RouteAck { msg_uuid, sub_key } => {
-                        self.exec_owner_ack(msg_uuid, sub_key, local_writes);
+                    InterShardMsg::RouteAck {
+                        subject_id,
+                        msg_uuid,
+                        sub_key,
+                    } => {
+                        self.exec_owner_ack(subject_id, msg_uuid, sub_key, local_writes);
                     }
                     InterShardMsg::RouteNack {
                         subject_id,
@@ -1340,11 +1359,12 @@ impl ShardContext {
                     sub_id: h.aux,
                 };
                 if owner == self.shard_id {
-                    self.exec_owner_ack(h.msg_uuid, sub_key, local_writes);
+                    self.exec_owner_ack(h.subject_id, h.msg_uuid, sub_key, local_writes);
                 } else {
                     self.send_to_shard(
                         owner,
                         InterShardMsg::RouteAck {
+                            subject_id: h.subject_id,
                             msg_uuid: h.msg_uuid,
                             sub_key,
                         },
@@ -1822,21 +1842,61 @@ impl ShardContext {
 
     fn exec_owner_ack(
         &mut self,
+        subject_id: u32,
         msg_uuid: UuidV7,
         sub_key: SubscriberKey,
         local_writes: &mut Vec<LocalWrite>,
     ) {
-        if self.router.ack(msg_uuid, sub_key) && self.wal.is_some() {
-            self.stage_wal_record(
-                &WalRecord::AckConsumer {
-                    msg_uuid,
-                    shard_id: sub_key.shard_id,
-                    conn_id: sub_key.conn_id,
-                    sub_id: sub_key.sub_id,
-                    completed: false,
-                },
-                local_writes,
-            );
+        if self.router.ack(msg_uuid, sub_key) {
+            if self.wal.is_some() {
+                self.stage_wal_record(
+                    &WalRecord::AckConsumer {
+                        msg_uuid,
+                        shard_id: sub_key.shard_id,
+                        conn_id: sub_key.conn_id,
+                        sub_id: sub_key.sub_id,
+                        completed: false,
+                    },
+                    local_writes,
+                );
+            }
+            // Queue for non-blocking batched async Raft ACK replication (0 hot-path latency).
+            if self.ack_batch_tx.is_some() {
+                let batch = self.pending_raft_acks.entry(subject_id).or_default();
+                batch.push(msg_uuid);
+                if batch.len() >= 500 {
+                    let uuids = std::mem::take(batch);
+                    self.dispatch_raft_ack_batch(subject_id, uuids);
+                }
+            }
+        }
+    }
+
+    fn dispatch_raft_ack_batch(&self, subject_id: u32, uuids: Vec<UuidV7>) {
+        if uuids.is_empty() {
+            return;
+        }
+        let Some(tx) = &self.ack_batch_tx else {
+            return;
+        };
+        let Some(subj_name) = self.router.subject_name(subject_id) else {
+            return;
+        };
+        let _ = tx.try_send((
+            subj_name.to_owned(),
+            WalRecord::AckBatch { subject_id, uuids },
+        ));
+    }
+
+    fn flush_all_raft_ack_batches(&mut self, now_ms: u64) {
+        self.last_ack_batch_flush_ms = now_ms;
+        let drained: Vec<(u32, Vec<UuidV7>)> = self
+            .pending_raft_acks
+            .drain()
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
+        for (subject_id, uuids) in drained {
+            self.dispatch_raft_ack_batch(subject_id, uuids);
         }
     }
 
