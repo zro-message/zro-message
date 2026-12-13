@@ -229,6 +229,18 @@ client.cancel("orders.created", msg_id)?;
 
 ---
 
+## Official SDKs
+
+| Language / Runtime | Repository | Install |
+| :--- | :--- | :--- |
+| **Rust** | [`zro-client`](crates/zro-client) *(in this repo)* | Cargo workspace / path |
+| **Go** | [`zro-message/zro-message-go`](https://github.com/zro-message/zro-message-go) | `go get github.com/zro-message/zro-message-go` |
+| **JavaScript / TypeScript (Node.js & Bun)** | [`zro-message/zro-message-js`](https://github.com/zro-message/zro-message-js) | `npm i zro-message` / `bun add zro-message` |
+| **PHP / Laravel** *(drop-in `laravel-queue-rabbitmq` compat)* | [`zro-message/zro-message-laravel`](https://github.com/zro-message/zro-message-laravel) | `composer require zro-message/zro-message-laravel` |
+| **Java 17+** | [`zro-message/zro-message-java`](https://github.com/zro-message/zro-message-java) | Maven / Gradle / JitPack |
+
+---
+
 ## Workspace Layout
 
 | Crate / Binary | Responsibility |
