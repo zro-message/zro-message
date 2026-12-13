@@ -1,0 +1,162 @@
+name: Release Binaries, .deb Packages & Docker Image
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build-linux:
+    name: Build Linux (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            deb_arch: amd64
+            linker: ""
+          - target: aarch64-unknown-linux-musl
+            deb_arch: arm64
+            linker: aarch64-linux-gnu-gcc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl & cross-compile toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static release binaries (zrod + zroctl)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} -p zrod -p zroctl
+          mkdir -p dist/bin
+          cp target/${{ matrix.target }}/release/zrod dist/bin/zrod
+          cp target/${{ matrix.target }}/release/zroctl dist/bin/zroctl
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            strip dist/bin/zrod dist/bin/zroctl
+          else
+            aarch64-linux-gnu-strip dist/bin/zrod dist/bin/zroctl
+          fi
+
+      - name: Package .tar.gz & Ubuntu/Debian .deb
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            TAG="v$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          fi
+          VER="${TAG#v}"
+
+          # 1. Portable static .tar.gz archive
+          mkdir -p release-assets
+          tar -C dist/bin -czf "release-assets/zromessage-${TAG}-${{ matrix.target }}.tar.gz" zrod zroctl
+
+          # 2. Ubuntu / Debian .deb package with systemd service
+          PKG="deb-pkg"
+          mkdir -p "$PKG/DEBIAN" "$PKG/usr/local/bin" "$PKG/lib/systemd/system" "$PKG/etc/zromessage"
+          install -m 0755 dist/bin/zrod "$PKG/usr/local/bin/zrod"
+          install -m 0755 dist/bin/zroctl "$PKG/usr/local/bin/zroctl"
+          install -m 0644 deploy/zrod.service "$PKG/lib/systemd/system/zrod.service"
+          install -m 0600 deploy/zrod.env.example "$PKG/etc/zromessage/zrod.env"
+
+          cat <<EOF > "$PKG/DEBIAN/control"
+          Package: zromessage
+          Version: ${VER}
+          Section: net
+          Priority: optional
+          Architecture: ${{ matrix.deb_arch }}
+          Maintainer: zromessage Contributors <https://github.com/zro-message/zro-message>
+          Description: Ultra-low-latency hybrid message broker in Rust (zrod + zroctl)
+           Thread-per-Core io_uring message broker unifying microsecond ephemeral pub/sub,
+           O_DIRECT durable WAL queues, and Fixed-K Sharded Multi-Raft Quorum replication.
+          EOF
+
+          cat <<'EOF' > "$PKG/DEBIAN/conffiles"
+          /etc/zromessage/zrod.env
+          EOF
+
+          cat <<'EOF' > "$PKG/DEBIAN/postinst"
+          #!/bin/sh
+          set -e
+          if ! id -u zro >/dev/null 2>&1; then
+            useradd --system --home-dir /var/lib/zro --shell /usr/sbin/nologin zro || true
+          fi
+          mkdir -p /var/lib/zro
+          chown -R zro:zro /var/lib/zro
+          if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+          fi
+          EOF
+          chmod 0755 "$PKG/DEBIAN/postinst"
+
+          dpkg-deb --build "$PKG" "release-assets/zromessage_${VER}_${{ matrix.deb_arch }}.deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets-${{ matrix.target }}
+          path: release-assets/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-linux
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd all-assets
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: all-assets/*
+
+  docker-ghcr:
+    name: Build & Push Multi-Arch Docker Image (GHCR)
+    needs: build-linux
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push ghcr.io/zro-message/zrod
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/zro-message/zrod:${{ github.ref_name }}
+            ghcr.io/zro-message/zrod:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

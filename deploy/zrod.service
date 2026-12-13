@@ -1,0 +1,23 @@
+[Unit]
+Description=zromessage Ultra-Low-Latency Hybrid Message Broker (zrod)
+Documentation=https://github.com/zro-message/zro-message
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zro
+Group=zro
+EnvironmentFile=-/etc/zromessage/zrod.env
+ExecStart=/usr/local/bin/zrod --listen 0.0.0.0:7222 --data-dir /var/lib/zro --metrics-listen 127.0.0.1:9100 --ui-listen 127.0.0.1:15672 --no-pin $ZRO_EXTRA_ARGS
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/zro
+
+[Install]
+WantedBy=multi-user.target

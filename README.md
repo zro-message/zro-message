@@ -125,7 +125,37 @@ Running natively on Linux with `io_uring` enabled (bypassing Docker NAT and secc
 
 ## Quick Start
 
-### 1. Build & Test
+### 1. Install on Linux / Ubuntu (No Rust / Cargo Required!)
+
+**One-line auto-installer (x86_64 & arm64 static binaries + optional `systemd`):**
+
+```bash
+# Install zrod + zroctl into /usr/local/bin
+curl -fsSL https://raw.githubusercontent.com/zro-message/zro-message/main/install.sh | sudo sh
+
+# Or install with systemd service (auto-start on boot)
+curl -fsSL https://raw.githubusercontent.com/zro-message/zro-message/main/install.sh | sudo sh -s -- --systemd
+sudo systemctl start zrod
+```
+
+**Ubuntu / Debian `.deb` package:**
+
+```bash
+curl -LO https://github.com/zro-message/zro-message/releases/latest/download/zromessage_0.1.0_amd64.deb
+sudo apt install ./zromessage_0.1.0_amd64.deb
+sudo systemctl enable --now zrod
+```
+
+**Docker (Multi-Arch `ghcr.io` Image):**
+
+```bash
+docker run -d --name zrod \
+  -p 7222:7222 -p 15672:15672 -p 9100:9100 \
+  -e ZRO_UI_USER=admin -e ZRO_UI_PASSWORD="your-strong-password" \
+  ghcr.io/zro-message/zrod:latest
+```
+
+**Or build from source (Rust 1.85+):**
 
 ```bash
 # Run workspace tests & strict linter
