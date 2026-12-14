@@ -19,8 +19,37 @@ use zro_telemetry::MetricsServer;
 
 static STOP_SIGNAL: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn handle_signal(_sig: libc::c_int) {
     STOP_SIGNAL.store(true, Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_windows_ctrl(_ctrl_type: u32) -> i32 {
+    STOP_SIGNAL.store(true, Ordering::SeqCst);
+    1
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+}
+
+fn install_signal_handlers() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, handle_signal as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handle_signal as libc::sighandler_t);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    #[cfg(windows)]
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(handle_windows_ctrl), 1);
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -378,11 +407,7 @@ fn run() -> Result<(), String> {
         None => None,
     };
 
-    unsafe {
-        libc::signal(libc::SIGINT, handle_signal as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_signal as libc::sighandler_t);
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
+    install_signal_handlers();
 
     let handle = BrokerServer::start(BrokerConfig {
         listen_addr: args.listen,

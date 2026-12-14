@@ -10,11 +10,14 @@
 //!   `TimingWheel`, `MaxConsumers(N)`, `Cancel`, and `Update` with zero hot-path locks
 
 mod control;
+#[cfg(unix)]
 mod poll_reactor;
 mod shard;
 mod snapshot;
 #[cfg(target_os = "linux")]
 mod uring_reactor;
+#[cfg(windows)]
+mod windows_reactor;
 
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -281,12 +284,12 @@ impl Drop for BrokerHandle {
     }
 }
 
-/// Coalesced per-shard wakeup primitive backed by Linux `eventfd` (or pipe fallback on non-Linux).
+/// Coalesced per-shard wakeup primitive backed by Linux `eventfd` (pipe on macOS/BSD, atomic on Windows).
 pub(crate) struct ShardWaker {
     pub(crate) sleeping: CachePadded<AtomicBool>,
     #[cfg(target_os = "linux")]
     efd: i32,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     pipe_fds: [i32; 2],
 }
 
@@ -304,7 +307,7 @@ impl ShardWaker {
                 efd,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             let mut fds = [0i32; 2];
             if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
@@ -319,15 +322,22 @@ impl ShardWaker {
                 pipe_fds: fds,
             })
         }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                sleeping: CachePadded::new(AtomicBool::new(false)),
+            })
+        }
     }
 
+    #[cfg(unix)]
     #[inline]
     pub(crate) fn read_fd(&self) -> i32 {
         #[cfg(target_os = "linux")]
         {
             self.efd
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             self.pipe_fds[0]
         }
@@ -357,7 +367,7 @@ impl ShardWaker {
                 let _ = libc::write(self.efd, (&val as *const u64).cast(), 8);
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             let byte: u8 = 1;
             unsafe {
@@ -366,6 +376,7 @@ impl ShardWaker {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn drain(&self) {
         #[cfg(target_os = "linux")]
         {
@@ -374,7 +385,7 @@ impl ShardWaker {
                 let _ = libc::read(self.efd, (&mut val as *mut u64).cast(), 8);
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             let mut buf = [0u8; 64];
             unsafe { while libc::read(self.pipe_fds[0], buf.as_mut_ptr().cast(), buf.len()) > 0 {} }
@@ -388,7 +399,7 @@ impl Drop for ShardWaker {
         unsafe {
             libc::close(self.efd);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
         unsafe {
             libc::close(self.pipe_fds[0]);
             libc::close(self.pipe_fds[1]);
@@ -453,6 +464,8 @@ impl BrokerServer {
         let use_uring = !config.force_poll_fallback && probe_io_uring();
         let backend_name = if use_uring {
             "Linux io_uring (Thread-per-Core)"
+        } else if cfg!(windows) {
+            "Windows native reactor (Thread-per-Core)"
         } else {
             "POSIX poll fallback (Thread-per-Core)"
         };
@@ -713,23 +726,64 @@ impl BrokerServer {
             }
         }
 
-        // Bind client SO_REUSEPORT listeners ONLY AFTER WAL + Raft recovery completes (rt#27).
+        // Bind client listeners ONLY AFTER WAL + Raft recovery completes (rt#27).
         let first_listener = bind_reuseport_listener(config.listen_addr)?;
         let actual_addr = first_listener.local_addr()?;
 
-        let mut listeners = Vec::with_capacity(num_shards);
-        listeners.push(first_listener);
-        for _ in 1..num_shards {
-            listeners.push(bind_reuseport_listener(actual_addr)?);
-        }
+        #[cfg(unix)]
+        let shard_acceptors: Vec<TcpListener> = {
+            let mut listeners = Vec::with_capacity(num_shards);
+            listeners.push(first_listener);
+            for _ in 1..num_shards {
+                listeners.push(bind_reuseport_listener(actual_addr)?);
+            }
+            listeners
+        };
+
+        let mut threads = Vec::with_capacity(num_shards + 1);
+
+        #[cfg(windows)]
+        let shard_acceptors: Vec<mpsc::Receiver<std::net::TcpStream>> = {
+            let mut txs = Vec::with_capacity(num_shards);
+            let mut rxs = Vec::with_capacity(num_shards);
+            for _ in 0..num_shards {
+                let (tx, rx) = mpsc::channel();
+                txs.push(tx);
+                rxs.push(rx);
+            }
+            let shut_acc = Arc::clone(&shutdown_flag);
+            let wakers_acc = Arc::clone(&wakers);
+            let acc_thread = thread::Builder::new()
+                .name("zro-accept-win".to_owned())
+                .spawn(move || {
+                    let mut rr = 0usize;
+                    while !shut_acc.load(Ordering::Relaxed) {
+                        match first_listener.accept() {
+                            Ok((stream, _)) => {
+                                let target = rr % txs.len();
+                                rr = rr.wrapping_add(1);
+                                if txs[target].send(stream).is_ok() {
+                                    wakers_acc[target].wake_if_sleeping();
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(_) => {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                    }
+                })?;
+            threads.push(acc_thread);
+            rxs
+        };
 
         let num_cpus = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
 
-        let mut threads = Vec::with_capacity(num_shards);
-
-        for (shard_id, ((listener, endpoints), (router, wal, persisted_subjects))) in listeners
+        for (shard_id, ((acceptor, endpoints), (router, wal, persisted_subjects))) in shard_acceptors
             .into_iter()
             .zip(mesh_endpoints.into_iter())
             .zip(recovered_shards.into_iter())
@@ -791,7 +845,7 @@ impl BrokerServer {
                     #[cfg(target_os = "linux")]
                     if use_uring {
                         if let Err(err) =
-                            uring_reactor::run_uring_shard(listener, ctx, ring_entries)
+                            uring_reactor::run_uring_shard(acceptor, ctx, ring_entries)
                         {
                             eprintln!("[zrod shard {shard_id}] io_uring exited with error: {err}");
                             health_cl.store(false, Ordering::SeqCst);
@@ -801,8 +855,15 @@ impl BrokerServer {
                     #[cfg(not(target_os = "linux"))]
                     let _ = ring_entries;
 
-                    if let Err(err) = poll_reactor::run_poll_shard(listener, ctx) {
+                    #[cfg(unix)]
+                    if let Err(err) = poll_reactor::run_poll_shard(acceptor, ctx) {
                         eprintln!("[zrod shard {shard_id}] poll reactor exited with error: {err}");
+                        health_cl.store(false, Ordering::SeqCst);
+                    }
+
+                    #[cfg(windows)]
+                    if let Err(err) = windows_reactor::run_windows_shard(acceptor, ctx) {
+                        eprintln!("[zrod shard {shard_id}] windows reactor exited with error: {err}");
                         health_cl.store(false, Ordering::SeqCst);
                     }
                 });

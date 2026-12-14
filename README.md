@@ -125,17 +125,23 @@ Running natively on Linux with `io_uring` enabled (bypassing Docker NAT and secc
 
 ## Quick Start
 
-### 1. Install on Linux / Ubuntu (No Rust / Cargo Required!)
+### 1. Install on Linux, macOS, or Windows (No Rust / Cargo Required!)
 
-**One-line auto-installer (x86_64 & arm64 static binaries + optional `systemd`):**
+**Linux & macOS (one-line auto-installer, `x86_64` & `arm64`):**
 
 ```bash
-# Install zrod + zroctl into /usr/local/bin
+# Install zrod + zroctl into /usr/local/bin (works on Linux & macOS Apple Silicon/Intel)
 curl -fsSL https://raw.githubusercontent.com/zro-message/zro-message/main/install.sh | sudo sh
 
-# Or install with systemd service (auto-start on boot)
+# Linux: install with systemd service (auto-start on boot)
 curl -fsSL https://raw.githubusercontent.com/zro-message/zro-message/main/install.sh | sudo sh -s -- --systemd
 sudo systemctl start zrod
+```
+
+**Windows Server / Windows 10 & 11 (PowerShell 1-line installer):**
+
+```powershell
+irm https://raw.githubusercontent.com/zro-message/zro-message/main/install.ps1 | iex
 ```
 
 **Ubuntu / Debian `.deb` package:**

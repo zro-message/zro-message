@@ -1,6 +1,7 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -672,8 +673,16 @@ fn list_segment_ids(dir: &Path) -> io::Result<Vec<u64>> {
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    let d = File::open(dir)?;
-    d.sync_all()
+    #[cfg(unix)]
+    {
+        let d = File::open(dir)?;
+        d.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 fn open_segment_file(
@@ -801,33 +810,50 @@ fn should_fallback_fallocate(errno: Option<i32>) -> bool {
 }
 
 fn pwrite_all_aligned(file: &File, buf: &[u8], mut offset: u64) -> io::Result<()> {
-    let fd = file.as_raw_fd();
-    let mut written = 0usize;
-    while written < buf.len() {
-        let slice = &buf[written..];
-        // SAFETY: `fd` is valid and `slice` is readable for `slice.len()` bytes.
-        let n = unsafe {
-            libc::pwrite(
-                fd,
-                slice.as_ptr().cast(),
-                slice.len(),
-                offset as libc::off_t,
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+    #[cfg(unix)]
+    {
+        let fd = file.as_raw_fd();
+        let mut written = 0usize;
+        while written < buf.len() {
+            let slice = &buf[written..];
+            // SAFETY: `fd` is valid and `slice` is readable for `slice.len()` bytes.
+            let n = unsafe {
+                libc::pwrite(
+                    fd,
+                    slice.as_ptr().cast(),
+                    slice.len(),
+                    offset as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
-            return Err(err);
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "short pwrite"));
+            }
+            written += n as usize;
+            offset += n as u64;
         }
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "short pwrite"));
-        }
-        written += n as usize;
-        offset += n as u64;
+        Ok(())
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut written = 0usize;
+        while written < buf.len() {
+            let n = file.seek_write(&buf[written..], offset)?;
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "short seek_write"));
+            }
+            written += n;
+            offset += n as u64;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

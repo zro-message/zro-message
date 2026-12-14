@@ -1,5 +1,6 @@
 use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -370,7 +371,9 @@ fn bridge_tls_connection(
         return;
     }
 
+    #[cfg(unix)]
     let client_fd = client_tcp.as_raw_fd();
+    #[cfg(unix)]
     let backend_fd = backend.as_raw_fd();
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -423,47 +426,69 @@ fn bridge_tls_connection(
             break;
         }
 
-        // 4. Block in poll(2) until socket readiness or 100ms shutdown check.
-        let mut c_events: libc::c_short = 0;
-        if !client_eof && (c2b_buf.len() - c2b_off) < MAX_C2B_BUF {
-            c_events |= libc::POLLIN;
-        }
-        if conn.wants_write() {
-            c_events |= libc::POLLOUT;
-        }
+        // 4. Block in poll(2) on Unix (zero busy-spin), or short non-blocking step on Windows.
+        #[cfg(unix)]
+        let (client_readable, backend_readable) = {
+            let mut c_events: libc::c_short = 0;
+            if !client_eof && (c2b_buf.len() - c2b_off) < MAX_C2B_BUF {
+                c_events |= libc::POLLIN;
+            }
+            if conn.wants_write() {
+                c_events |= libc::POLLOUT;
+            }
 
-        let mut b_events: libc::c_short = 0;
-        if !backend_eof && client_write_blocked_since.is_none() {
-            b_events |= libc::POLLIN;
-        }
-        if c2b_off < c2b_buf.len() {
-            b_events |= libc::POLLOUT;
-        }
+            let mut b_events: libc::c_short = 0;
+            if !backend_eof && client_write_blocked_since.is_none() {
+                b_events |= libc::POLLIN;
+            }
+            if c2b_off < c2b_buf.len() {
+                b_events |= libc::POLLOUT;
+            }
 
-        let mut pfds = [
-            libc::pollfd {
-                fd: client_fd,
-                events: c_events,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: backend_fd,
-                events: b_events,
-                revents: 0,
-            },
-        ];
+            let mut pfds = [
+                libc::pollfd {
+                    fd: client_fd,
+                    events: c_events,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: backend_fd,
+                    events: b_events,
+                    revents: 0,
+                },
+            ];
 
-        // SAFETY: `pfds` is a valid 2-element array of `libc::pollfd` with open FDs.
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
+            // SAFETY: `pfds` is a valid 2-element array of `libc::pollfd` with open FDs.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                // Check stall deadlines on poll timeout.
+                if let Some(since) = client_write_blocked_since
+                    && since.elapsed() >= cfg.write_timeout
+                {
+                    break;
+                }
+                if let Some(since) = backend_write_blocked_since
+                    && since.elapsed() >= cfg.write_timeout
+                {
+                    break;
+                }
                 continue;
             }
-            break;
-        }
-        if rc == 0 {
-            // Check stall deadlines on poll timeout.
+            (
+                (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0,
+                (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0,
+            )
+        };
+
+        #[cfg(not(unix))]
+        let (client_readable, backend_readable) = {
             if let Some(since) = client_write_blocked_since
                 && since.elapsed() >= cfg.write_timeout
             {
@@ -474,11 +499,15 @@ fn bridge_tls_connection(
             {
                 break;
             }
-            continue;
-        }
+            thread::sleep(Duration::from_millis(1));
+            (
+                !client_eof && (c2b_buf.len() - c2b_off) < MAX_C2B_BUF,
+                !backend_eof && client_write_blocked_since.is_none(),
+            )
+        };
 
         // 5. Read TLS records from client if readable.
-        if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 && !client_eof {
+        if client_readable && !client_eof {
             loop {
                 match conn.read_tls(&mut client_tcp) {
                     Ok(0) => {
@@ -523,7 +552,7 @@ fn bridge_tls_connection(
         }
 
         // 6. Read plaintext from backend if readable.
-        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 && !backend_eof {
+        if backend_readable && !backend_eof {
             loop {
                 match backend.read(&mut tmp) {
                     Ok(0) => {
