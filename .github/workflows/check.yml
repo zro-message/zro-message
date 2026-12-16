@@ -35,3 +35,8 @@ jobs:
 
       - name: cargo check (workspace, all targets)
         run: cargo check --locked --workspace --all-targets
+
+      # The only place the Windows IOCP reactor runs on a real Windows kernel.
+      - name: cargo test (workspace)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --workspace
