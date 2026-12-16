@@ -352,10 +352,9 @@ fn run_tcp_bench(
     let ready = Arc::new(Barrier::new(2));
 
     let ready_sub = Arc::clone(&ready);
-    let sub_core = shards + 1;
     let sub_thread = thread::spawn(move || {
         #[cfg(target_os = "linux")]
-        pin_to_core(sub_core);
+        pin_to_core(shards + 1);
         let mut sub = ZroClient::connect(target_addr).expect("sub connect");
         sub.subscribe("bench.latency", 65_536).expect("sub");
         ready_sub.wait();
