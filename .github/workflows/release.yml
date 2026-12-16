@@ -163,7 +163,12 @@ jobs:
         run: |
           $Tag = $env:GITHUB_REF_NAME
           if (-not $Tag.StartsWith("v")) {
-            $Tag = "v0.1.0"
+            # Manual dispatch: fall back to the workspace version, like the Linux/macOS jobs.
+            $Version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            if (-not $Version) {
+              throw "Cannot determine workspace version from Cargo.toml"
+            }
+            $Tag = "v$Version"
           }
           cargo build --release --locked --target x86_64-pc-windows-msvc -p zrod -p zroctl
           New-Item -ItemType Directory -Force -Path dist\bin, release-assets | Out-Null
