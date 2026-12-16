@@ -456,16 +456,28 @@ impl Drop for ShardWaker {
 pub fn probe_io_uring() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let mut params = [0u8; 120];
-        let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 2u32, params.as_mut_ptr()) };
-        if fd >= 0 {
-            unsafe {
-                libc::close(fd as libc::c_int);
-            }
-            true
-        } else {
-            false
-        }
+        // Run the probe on a throwaway thread. Creating and closing an io_uring
+        // queues task work (`TIF_NOTIFY_SIGNAL`) on the calling task; that makes
+        // later blocking socket calls with `SO_RCVTIMEO` return `EINTR` even
+        // though no signal is ever delivered. Keeping the probe on its own
+        // thread leaves the caller's task-work state clean.
+        thread::Builder::new()
+            .name("zro-uring-probe".into())
+            .spawn(|| {
+                let mut params = [0u8; 120];
+                let fd =
+                    unsafe { libc::syscall(libc::SYS_io_uring_setup, 2u32, params.as_mut_ptr()) };
+                if fd >= 0 {
+                    unsafe {
+                        libc::close(fd as libc::c_int);
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+            .map(|handle| handle.join().unwrap_or(false))
+            .unwrap_or(false)
     }
     #[cfg(not(target_os = "linux"))]
     {
