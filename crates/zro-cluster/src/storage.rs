@@ -486,8 +486,18 @@ fn list_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    let f = File::open(dir)?;
-    f.sync_all()
+    #[cfg(unix)]
+    {
+        let f = File::open(dir)?;
+        f.sync_all()
+    }
+    // Windows refuses to open a directory as a plain file (`ERROR_ACCESS_DENIED`); the file's
+    // own `sync_all` already provides the durability, matching `zro_storage::wal::sync_dir`.
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 fn encode_wal_record(rec_type: u8, payload: &[u8], dst: &mut Vec<u8>) {
