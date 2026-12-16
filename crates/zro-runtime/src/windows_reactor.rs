@@ -184,7 +184,6 @@ pub(crate) fn run_windows_shard(
         }
     }
 
-    ctx.flush_on_shutdown();
     Ok(())
 }
 
@@ -192,11 +191,11 @@ fn queue_writes(conns: &mut FxHashMap<u32, WinConn>, writes: &mut Vec<LocalWrite
     for w in writes.drain(..) {
         if let Some(conn) = conns.get_mut(&w.conn_id) {
             let pending = conn.tx_buf.len().saturating_sub(conn.tx_off);
-            if pending.saturating_add(w.data.len()) > MAX_CONN_TX_BYTES {
+            if pending.saturating_add(w.frame.len()) > MAX_CONN_TX_BYTES {
                 conn.overflow_close = true;
                 continue;
             }
-            conn.tx_buf.extend_from_slice(&w.data);
+            conn.tx_buf.extend_from_slice(w.frame.as_slice());
         }
     }
 }
