@@ -243,7 +243,9 @@ fn run() -> Result<(), String> {
     println!("  CPU Cores       : {detected_cpus} (configured shards: {shards})");
     println!(
         "  I/O Backend     : {}",
-        if uring_ready && !args.force_poll {
+        if cfg!(windows) {
+            "Windows IOCP (native, READY)"
+        } else if uring_ready && !args.force_poll {
             "Linux io_uring (native, READY)"
         } else {
             "POSIX poll fallback"
