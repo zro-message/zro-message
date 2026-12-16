@@ -1,4 +1,5 @@
 /target
+/zro-data
 **/*.rs.bk
 *.pdb
 .DS_Store
