@@ -42,6 +42,21 @@ fn unique_temp_dir(tag: &str) -> PathBuf {
     p
 }
 
+/// Count `.wal` segment files across both shards of a 2-shard broker data dir.
+fn wal_segment_count(data_dir: &std::path::Path) -> usize {
+    let mut total = 0usize;
+    for s in 0..2 {
+        let seg_dir = data_dir.join("wal").join(format!("shard-{s:02}"));
+        if let Ok(rd) = fs::read_dir(&seg_dir) {
+            total += rd
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".wal"))
+                .count();
+        }
+    }
+    total
+}
+
 /// 1. Raft state-machine snapshot compaction + full 3-node restart recovery (`rt#11`, `rt#1`).
 #[test]
 fn raft_snapshot_compaction_and_full_restart_recovery() {
@@ -410,15 +425,25 @@ fn sustained_soak_bounded_wal_gc_and_zero_drops() {
         "soak must have zero mesh drops"
     );
 
-    let mut total_wal_segs = 0usize;
-    for s in 0..2 {
-        let seg_dir = data_dir.join("wal").join(format!("shard-{s:02}"));
-        if let Ok(rd) = fs::read_dir(&seg_dir) {
-            total_wal_segs += rd
-                .flatten()
-                .filter(|e| e.file_name().to_string_lossy().ends_with(".wal"))
-                .count();
-        }
+    let mut total_wal_segs = wal_segment_count(&data_dir);
+    // Segment GC only runs on a durable commit boundary where the owner shard has no
+    // in-flight/pending/scheduled traffic. The last ACK is fire-and-forget, so an
+    // immediate sample races the ACK itself; drive quiet commit boundaries until the
+    // WAL settles instead of asserting on a single instantaneous observation.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while total_wal_segs > 4 && Instant::now() < deadline {
+        pub_cli.ping().expect("soak ping barrier");
+        let (id, _) = pub_cli
+            .publish_durable_by_id(sid, &payload, PublishOptions::one_to_one())
+            .expect("soak gc-drive pub");
+        let msg = sub
+            .next_message(Some(Duration::from_secs(2)))
+            .expect("soak gc-drive recv")
+            .expect("soak gc-drive msg");
+        assert_eq!(msg.msg_uuid, id);
+        sub.ack(&msg).expect("soak gc-drive ack");
+        std::thread::sleep(Duration::from_millis(2));
+        total_wal_segs = wal_segment_count(&data_dir);
     }
     assert!(
         total_wal_segs <= 4,
@@ -604,9 +629,13 @@ fn conflation_mode_replaces_pending_and_survives_wal_recovery() {
     );
 
     // Broadcast LVC check while live: publish 5 quotes, then subscribe -> gets latest immediately!
+    // Durable publishes are required as a barrier: a PING is answered by this connection's
+    // local shard, while a Broadcast is executed by the subject's owner shard, and only the
+    // owner updates the Last-Value Cache. Waiting for PUB_ACK proves the owner has applied
+    // every quote before the SUB, so the snapshot must be `1.0905`.
     for i in 1..=5u32 {
-        pub_cli
-            .publish(
+        let _ = pub_cli
+            .publish_durable(
                 "md.quote.eurusd",
                 format!("1.090{i}").as_bytes(),
                 PublishOptions::broadcast(),
