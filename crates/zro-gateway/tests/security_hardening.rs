@@ -300,8 +300,10 @@ fn sec9_nats_compliance_unsub_max_msgs_hpub_queue_reply_and_dup_sub() {
     let mut pub_r = BufReader::new(pub_sock);
     line.clear();
     pub_r.read_line(&mut line).unwrap(); // INFO
+    // One subject: publish order is only guaranteed within a subject, since subjects with
+    // different owner shards travel different paths through the mesh.
     pub_w
-        .write_all(b"CONNECT {\"verbose\":false}\r\nPUB jobs.1 1\r\na\r\nPUB jobs.2 1\r\nb\r\nPUB jobs.3 1\r\nc\r\n")
+        .write_all(b"CONNECT {\"verbose\":false}\r\nPUB jobs.1 1\r\na\r\nPUB jobs.1 1\r\nb\r\nPUB jobs.1 1\r\nc\r\n")
         .unwrap();
 
     // Must receive msg 1 and msg 2, then NO msg 3!
@@ -462,11 +464,28 @@ fn sec7_gateway_enforces_max_connections_cap() {
     let mut c2 = TcpStream::connect(gw.local_addr()).unwrap();
     c2.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let mut buf = [0u8; 16];
-    assert!(matches!(c2.read(&mut buf), Ok(0) | Err(_)));
+    let r2 = loop {
+        match c2.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => break other,
+        }
+    };
+    // A rejected connection is closed by the gateway (EOF on Unix, connection
+    // reset on some platforms). A timeout means the gateway kept it open.
+    match r2 {
+        Ok(0) => {}
+        Err(e)
+            if e.kind() != std::io::ErrorKind::WouldBlock
+                && e.kind() != std::io::ErrorKind::TimedOut => {}
+        other => panic!("second connection was not rejected by the gateway: {other:?}"),
+    }
 
     // Dropping c1 frees the slot
     drop(r1);
-    std::thread::sleep(Duration::from_millis(100));
+    let t0 = std::time::Instant::now();
+    while gw.active_connections() != 0 && t0.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(gw.active_connections(), 0);
 
     let c3 = TcpStream::connect(gw.local_addr()).unwrap();
