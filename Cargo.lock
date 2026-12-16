@@ -1224,6 +1224,7 @@ dependencies = [
  "libc",
  "rustc-hash",
  "socket2",
+ "windows-sys 0.52.0",
  "zro-cluster",
  "zro-mem",
  "zro-proto",

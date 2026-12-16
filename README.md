@@ -288,7 +288,7 @@ client.cancel("orders.created", msg_id)?;
 | `crates/zro-cluster` | Fixed-K Sharded Multi-Raft (Pre-Vote, Leader Lease, pipelined replication, `RaftStore`, snapshot compaction, dynamic membership) |
 | `crates/zro-telemetry` | Zero-lock per-shard counters and HTTP Prometheus `/metrics` & `/healthz` server |
 | `crates/zro-security` | Constant-time auth, brute-force rate limiter, wildcard RBAC, global multi-tenant quotas, TLS 1.3 (`rustls`) |
-| `crates/zro-runtime` | Thread-per-Core Linux `io_uring` + POSIX `poll` reactor, WAL/Raft recovery, batched ACK replicator, WORM archive worker |
+| `crates/zro-runtime` | Thread-per-Core Linux `io_uring`, Windows IOCP and POSIX `poll` reactors, WAL/Raft recovery, batched ACK replicator, WORM archive worker |
 | `crates/zro-client` | Native Rust SDK (`ZroClient` TCP/TLS 1.3 and `ZroClusterClient` 1-hop smart leader routing) |
 | `crates/zro-gateway` | Web Management Console (`:15672`), Async Geo-Replication `MirrorWorker`, NATS Text (`:4222`), and MQTT 3.1.1 (`:1883`) gateways |
 | `crates/zro-bench` | Open-loop benchmark suite (pipeline, TCP, durable WAL, 3-node quorum, 2-hop request/worker) |

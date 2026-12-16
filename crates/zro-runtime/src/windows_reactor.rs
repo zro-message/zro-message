@@ -1,41 +1,30 @@
-//! Portable Windows Thread-per-Core reactor.
+//! Native Windows IOCP Thread-per-Core shard reactor.
 //!
 //! Drives the exact same lock-free [`ShardContext`] state machine as the Linux `io_uring`
-//! and POSIX `poll` reactors, accepting sockets distributed round-robin from the main
-//! Windows TCP listener thread.
+//! reactor, sleeping in `GetQueuedCompletionStatusEx` until the kernel reports a finished
+//! `WSARecv`/`WSASend`, a peer shard posts a wake-up packet, or the acceptor thread dispatches a
+//! new connection. Buffer lifetimes and the abort/deferred-close rules live in
+//! [`super::windows_iocp`].
 
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
 
-use rustc_hash::FxHashMap;
-
+use crate::IOCP_WAKE_KEY;
 use crate::shard::{LocalWrite, ShardContext};
+use crate::windows_iocp::{
+    ConnState, IocpConns, Op, abort_pending, arm_recv, complete_send, completion_entries,
+    create_port, dequeue, maybe_arm_send,
+};
 
+/// Hard per-connection outbound queue cap (16 MiB) preventing slow/abusive readers from OOMing
+/// the broker (`rt#20`).
 const MAX_CONN_TX_BYTES: usize = 16 * 1024 * 1024;
-
-struct WinConn {
-    stream: TcpStream,
-    rx_accum: Vec<u8>,
-    tx_buf: Vec<u8>,
-    tx_off: usize,
-    overflow_close: bool,
-}
-
-impl WinConn {
-    #[inline]
-    fn compact_tx(&mut self) {
-        if self.tx_off == self.tx_buf.len() {
-            self.tx_buf.clear();
-            self.tx_off = 0;
-        } else if self.tx_off >= 4096 {
-            self.tx_buf.drain(..self.tx_off);
-            self.tx_off = 0;
-        }
-    }
-}
+/// Kernel wait while the Timing Wheel has timers (1 ms) and while fully idle (25 ms safety net:
+/// wake-ups normally arrive as completion-port packets).
+const TIMER_WAIT_MS: u32 = 1;
+const IDLE_WAIT_MS: u32 = 25;
 
 pub(crate) fn run_windows_shard(
     accept_rx: Receiver<TcpStream>,
@@ -43,159 +32,202 @@ pub(crate) fn run_windows_shard(
 ) -> io::Result<()> {
     let wakers = std::sync::Arc::clone(&ctx.wakers);
     let my_waker = &wakers[ctx.shard_id as usize];
+    let port = my_waker
+        .attach_port(create_port()?)
+        .ok_or_else(|| io::Error::other("shard waker already owns a completion port"))?;
 
     let mut next_conn_id: u32 = 1;
-    let mut conns: FxHashMap<u32, WinConn> = FxHashMap::default();
+    let mut conns = IocpConns::new(port);
     let mut local_writes: Vec<LocalWrite> = Vec::with_capacity(256);
-    let mut read_buf = vec![0u8; 65536];
-    let mut dead_ids: Vec<u32> = Vec::with_capacity(16);
-    let mut conn_ids: Vec<u32> = Vec::with_capacity(64);
+    let mut outbound = Outbound::default();
+    let mut entries = completion_entries();
 
     while !ctx.is_shutting_down() {
-        let mut active = false;
+        // 1. Register the connections the acceptor thread dispatched to this shard.
+        accept_new(&accept_rx, &mut conns, &mut ctx, &mut next_conn_id);
 
-        // 1. Accept any newly dispatched TCP connections.
-        while let Ok(stream) = accept_rx.try_recv() {
-            let _ = stream.set_nonblocking(true);
-            let _ = stream.set_nodelay(true);
-            let id = next_conn_id;
-            next_conn_id = next_conn_id.wrapping_add(1).max(1);
-            ctx.on_connection_opened();
-            conns.insert(
-                id,
-                WinConn {
-                    stream,
-                    rx_accum: Vec::new(),
-                    tx_buf: Vec::with_capacity(8192),
-                    tx_off: 0,
-                    overflow_close: false,
-                },
-            );
-            active = true;
-        }
-
-        // 2. Drain inter-shard mesh & fire Timing Wheel timers.
-        if ctx.drain_mesh(&mut local_writes) > 0 {
-            active = true;
-        }
+        // 2. Drain cross-shard SPSC mesh & control plane, tick the Timing Wheel, queue outbound
+        //    frames and submit sends for connections that have no send in flight.
+        ctx.drain_mesh(&mut local_writes);
         ctx.tick_timers(&mut local_writes);
-        if !local_writes.is_empty() {
-            active = true;
-            queue_writes(&mut conns, &mut local_writes);
-        }
+        flush_outbound(&mut conns, &mut ctx, &mut local_writes, &mut outbound);
 
-        // 3. Non-blocking read from all active connections.
-        conn_ids.clear();
-        conn_ids.extend(conns.keys().copied());
-        dead_ids.clear();
+        // 3. Coalesced sleep check: mark sleeping, then re-check every asynchronous source so a
+        //    wake-up that raced with the work above is never lost.
+        my_waker.sleeping.store(true, Ordering::SeqCst);
+        let mut raced = accept_new(&accept_rx, &mut conns, &mut ctx, &mut next_conn_id);
+        raced |= ctx.drain_mesh(&mut local_writes) > 0;
+        raced |= !local_writes.is_empty();
+        let timeout_ms = if raced {
+            0
+        } else if ctx.has_scheduled_timers() {
+            TIMER_WAIT_MS
+        } else {
+            IDLE_WAIT_MS
+        };
 
-        for &conn_id in &conn_ids {
-            let mut close = false;
-            if let Some(conn) = conns.get_mut(&conn_id) {
-                loop {
-                    match conn.stream.read(&mut read_buf) {
-                        Ok(0) => {
-                            close = true;
-                            break;
-                        }
-                        Ok(n) => {
-                            active = true;
-                            let ok = ctx.process_incoming_bytes(
-                                conn_id,
-                                &mut conn.rx_accum,
-                                &read_buf[..n],
-                                &mut local_writes,
-                            );
-                            if !ok {
-                                close = true;
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            close = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if close {
-                dead_ids.push(conn_id);
-            }
-        }
+        // 4. Sleep in the kernel until a completion or wake-up packet arrives.
+        let n = dequeue(port, &mut entries, timeout_ms);
+        my_waker.sleeping.store(false, Ordering::Relaxed);
 
-        // 4. Adaptive Group Commit for all durable records received in this tick.
-        let _ = ctx.commit_wal(&mut local_writes);
-
-        // 5. Flush outbound buffers across all connections.
-        queue_writes(&mut conns, &mut local_writes);
-        for (&conn_id, conn) in conns.iter_mut() {
-            if conn.overflow_close {
-                if !dead_ids.contains(&conn_id) {
-                    dead_ids.push(conn_id);
-                }
+        // 5. Harvest the whole batch of completions in one pass (zero lock, one syscall).
+        for entry in &entries[..n] {
+            if entry.lpCompletionKey == IOCP_WAKE_KEY {
                 continue;
             }
-            if conn.tx_off < conn.tx_buf.len() {
-                loop {
-                    match conn.stream.write(&conn.tx_buf[conn.tx_off..]) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            active = true;
-                            conn.tx_off += n;
-                            conn.compact_tx();
-                            if conn.tx_off >= conn.tx_buf.len() {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            if !dead_ids.contains(&conn_id) {
-                                dead_ids.push(conn_id);
-                            }
-                            break;
-                        }
-                    }
-                }
+            let conn_id = entry.lpCompletionKey as u32;
+            let Some(conn) = conns.map.get_mut(&conn_id) else {
+                continue;
+            };
+            // `Internal` carries the NTSTATUS of the finished I/O; `0` is `STATUS_SUCCESS`.
+            let ok = entry.Internal == 0;
+            let bytes = entry.dwNumberOfBytesTransferred as usize;
+            match conn.take_completion(entry) {
+                Some(Op::Recv) => on_recv_complete(conn, ok, bytes, &mut ctx, &mut local_writes),
+                Some(Op::Send) => on_send_complete(conn, ok, bytes, &mut ctx, &mut local_writes),
+                None => continue,
+            }
+            if conn.is_drained() {
+                conns.map.remove(&conn_id);
             }
         }
 
-        // 6. Clean up closed/overflowed connections.
-        for cid in dead_ids.drain(..) {
-            if conns.remove(&cid).is_some() {
-                ctx.on_connection_closed(cid, &mut local_writes);
-            }
-        }
-        queue_writes(&mut conns, &mut local_writes);
-
-        if !active {
-            my_waker.sleeping.store(true, Ordering::SeqCst);
-            if ctx.drain_mesh(&mut local_writes) == 0 && local_writes.is_empty() {
-                let wait = if ctx.has_scheduled_timers() {
-                    Duration::from_millis(1)
-                } else {
-                    Duration::from_millis(2)
-                };
-                std::thread::sleep(wait);
-            }
-            my_waker.sleeping.store(false, Ordering::Relaxed);
-        }
+        // 6. Adaptive Group Commit: flush every durable record staged while handling this batch
+        //    in ONE write + sync, then push the frames it produced right away.
+        let _ = ctx.commit_wal(&mut local_writes);
+        flush_outbound(&mut conns, &mut ctx, &mut local_writes, &mut outbound);
     }
 
+    // `conns` aborts and drains every outstanding operation here before anything is freed.
     Ok(())
 }
 
-fn queue_writes(conns: &mut FxHashMap<u32, WinConn>, writes: &mut Vec<LocalWrite>) {
-    for w in writes.drain(..) {
-        if let Some(conn) = conns.get_mut(&w.conn_id) {
-            let pending = conn.tx_buf.len().saturating_sub(conn.tx_off);
-            if pending.saturating_add(w.frame.len()) > MAX_CONN_TX_BYTES {
-                conn.overflow_close = true;
-                continue;
-            }
-            conn.tx_buf.extend_from_slice(w.frame.as_slice());
+/// Register the connections dispatched by the acceptor thread; `true` if any were taken.
+fn accept_new(
+    accept_rx: &Receiver<TcpStream>,
+    conns: &mut IocpConns,
+    ctx: &mut ShardContext,
+    next_conn_id: &mut u32,
+) -> bool {
+    let mut any = false;
+    while let Ok(stream) = accept_rx.try_recv() {
+        any = true;
+        let _ = stream.set_nodelay(true);
+        let conn_id = *next_conn_id;
+        *next_conn_id = next_conn_id.wrapping_add(1).max(1);
+        let mut conn = Box::new(ConnState::new(conn_id, stream));
+        if conns.register(&mut conn).is_ok() {
+            ctx.on_connection_opened();
+            conns.map.insert(conn_id, conn);
+        }
+        // A failed registration leaves nothing in flight, so dropping `conn` closes the socket.
+    }
+    any
+}
+
+/// Scratch lists shared by consecutive [`flush_outbound`] calls; always drained before returning.
+#[derive(Default)]
+struct Outbound {
+    /// Connections whose first pending bytes just arrived and may need a send submitted.
+    dirty_send: Vec<u32>,
+    /// Connections whose outbound queue exceeded `MAX_CONN_TX_BYTES`.
+    overflow: Vec<u32>,
+}
+
+/// Queue pending local writes, tear down overflowed connections, and submit sends for
+/// connections that have bytes ready and no send in flight.
+fn flush_outbound(
+    conns: &mut IocpConns,
+    ctx: &mut ShardContext,
+    local_writes: &mut Vec<LocalWrite>,
+    out: &mut Outbound,
+) {
+    for lw in local_writes.drain(..) {
+        let Some(conn) = conns.map.get_mut(&lw.conn_id) else {
+            continue;
+        };
+        if conn.closing {
+            continue;
+        }
+        if conn.queued_tx_len().saturating_add(lw.frame.len()) > MAX_CONN_TX_BYTES {
+            out.overflow.push(lw.conn_id);
+            continue;
+        }
+        let idle = conn.tx_pending.is_empty() && !conn.send_inflight;
+        conn.tx_pending.extend_from_slice(lw.frame.as_slice());
+        if idle {
+            out.dirty_send.push(lw.conn_id);
         }
     }
+    for conn_id in out.overflow.drain(..) {
+        if let Some(conn) = conns.map.get_mut(&conn_id) {
+            initiate_close(conn, ctx, local_writes);
+            if conn.is_drained() {
+                conns.map.remove(&conn_id);
+            }
+        }
+    }
+    for conn_id in out.dirty_send.drain(..) {
+        if let Some(conn) = conns.map.get_mut(&conn_id) {
+            if maybe_arm_send(conn).is_err() {
+                initiate_close(conn, ctx, local_writes);
+            }
+            if conn.is_drained() {
+                conns.map.remove(&conn_id);
+            }
+        }
+    }
+}
+
+/// Begin tearing a connection down: release its router state, then abort its outstanding
+/// operations. Their cancelled completions are what finally release the connection.
+fn initiate_close(
+    conn: &mut ConnState,
+    ctx: &mut ShardContext,
+    local_writes: &mut Vec<LocalWrite>,
+) {
+    if conn.closing {
+        return;
+    }
+    conn.closing = true;
+    ctx.on_connection_closed(conn.id, local_writes);
+    abort_pending(conn);
+}
+
+/// A receive finished: parse the bytes and re-arm, or tear the connection down (`0` bytes means
+/// the peer closed, a failed status means the socket broke).
+fn on_recv_complete(
+    conn: &mut ConnState,
+    ok: bool,
+    len: usize,
+    ctx: &mut ShardContext,
+    local_writes: &mut Vec<LocalWrite>,
+) {
+    let healthy = ok
+        && len > 0
+        && !conn.closing
+        && ctx.process_incoming_bytes(
+            conn.id,
+            &mut conn.rx_accum,
+            &conn.recv_buf[..len],
+            local_writes,
+        )
+        && arm_recv(conn).is_ok();
+    if !healthy {
+        initiate_close(conn, ctx, local_writes);
+    }
+}
+
+/// A send finished: hand over the next pending bytes, or tear the connection down.
+fn on_send_complete(
+    conn: &mut ConnState,
+    ok: bool,
+    sent: usize,
+    ctx: &mut ShardContext,
+    local_writes: &mut Vec<LocalWrite>,
+) {
+    if ok && !conn.closing && complete_send(conn, sent).is_ok() {
+        return;
+    }
+    initiate_close(conn, ctx, local_writes);
 }

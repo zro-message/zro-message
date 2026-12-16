@@ -42,6 +42,11 @@ libc = "0.2"
 rustc-hash = "2"
 socket2 = { version = "0.5", features = ["all"] }
 io-uring = "0.7"
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
 rcgen = "0.13"

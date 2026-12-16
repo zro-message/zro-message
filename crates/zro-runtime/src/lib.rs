@@ -5,6 +5,8 @@
 //! - Native Linux `io_uring` reactor (completion-safe owned buffers, batched `submit_and_wait`,
 //!   coalesced `eventfd` cross-shard wakeups) with automatic `poll` fallback when `io_uring`
 //!   is unavailable or blocked by container seccomp
+//! - Native Windows IOCP reactor (overlapped `WSARecv`/`WSASend`, batched completion harvest,
+//!   completion-port wakeups) driving the same lock-free state machine
 //! - Lock-free `ShardMesh` (`zro-mem` wait-free SPSC rings) for cross-shard routing
 //! - Deterministic `owner_shard = subject_id % num_shards` ownership for atomic `O(1)`
 //!   `TimingWheel`, `MaxConsumers(N)`, `Cancel`, and `Update` with zero hot-path locks
@@ -16,6 +18,8 @@ mod shard;
 mod snapshot;
 #[cfg(target_os = "linux")]
 mod uring_reactor;
+#[cfg(windows)]
+mod windows_iocp;
 #[cfg(windows)]
 mod windows_reactor;
 
@@ -37,6 +41,15 @@ use zro_storage::{
     ShardWal, SpillRing, StreamArchive, StreamArchiveConfig, StreamEntry, WalConfig, WalRecord,
 };
 use zro_telemetry::BrokerMetrics;
+
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
+#[cfg(windows)]
+use std::sync::OnceLock;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::HANDLE;
+#[cfg(windows)]
+use windows_sys::Win32::System::IO::PostQueuedCompletionStatus;
 
 use control::ControlPlane;
 use shard::{InterShardMsg, ShardContext, now_unix_ms};
@@ -284,13 +297,22 @@ impl Drop for BrokerHandle {
     }
 }
 
-/// Coalesced per-shard wakeup primitive backed by Linux `eventfd` (pipe on macOS/BSD, atomic on Windows).
+/// Completion key of the wake-up packet [`ShardWaker`] posts to a Windows shard's completion
+/// port. `windows_reactor` keys real I/O by connection id, which starts at 1.
+#[cfg(windows)]
+const IOCP_WAKE_KEY: usize = 0;
+
+/// Coalesced per-shard wakeup primitive backed by Linux `eventfd` (pipe on macOS/BSD, a
+/// completion-port packet on Windows).
 pub(crate) struct ShardWaker {
     pub(crate) sleeping: CachePadded<AtomicBool>,
     #[cfg(target_os = "linux")]
     efd: i32,
     #[cfg(all(unix, not(target_os = "linux")))]
     pipe_fds: [i32; 2],
+    /// The shard's completion port, published by the shard thread once it starts waiting on it.
+    #[cfg(windows)]
+    port: OnceLock<OwnedHandle>,
 }
 
 impl ShardWaker {
@@ -326,8 +348,17 @@ impl ShardWaker {
         {
             Ok(Self {
                 sleeping: CachePadded::new(AtomicBool::new(false)),
+                port: OnceLock::new(),
             })
         }
+    }
+
+    /// Publish the shard's completion port so cross-shard wake-ups can post to it, and return the
+    /// raw handle the shard waits on. The waker keeps the port open until all wakers are dropped.
+    #[cfg(windows)]
+    pub(crate) fn attach_port(&self, port: OwnedHandle) -> Option<HANDLE> {
+        self.port.set(port).ok()?;
+        self.port.get().map(|owned| owned.as_raw_handle() as HANDLE)
     }
 
     #[cfg(unix)]
@@ -372,6 +403,20 @@ impl ShardWaker {
             let byte: u8 = 1;
             unsafe {
                 let _ = libc::write(self.pipe_fds[1], (&byte as *const u8).cast(), 1);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(port) = self.port.get() {
+            // SAFETY: the stored handle stays open until every `ShardWaker` is dropped, which
+            // outlives all shard threads; a key-only packet without an OVERLAPPED is always
+            // accepted.
+            unsafe {
+                PostQueuedCompletionStatus(
+                    port.as_raw_handle() as HANDLE,
+                    0,
+                    IOCP_WAKE_KEY,
+                    std::ptr::null(),
+                );
             }
         }
     }
@@ -465,7 +510,7 @@ impl BrokerServer {
         let backend_name = if use_uring {
             "Linux io_uring (Thread-per-Core)"
         } else if cfg!(windows) {
-            "Windows native reactor (Thread-per-Core)"
+            "Windows IOCP (Thread-per-Core)"
         } else {
             "POSIX poll fallback (Thread-per-Core)"
         };

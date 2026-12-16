@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Thread-per-Core Linux io_uring + fallback network broker runtime for zromessage"
+description = "Thread-per-Core Linux io_uring, Windows IOCP and POSIX poll network broker runtime for zromessage"
 
 [dependencies]
 crc32c.workspace = true
@@ -21,3 +21,6 @@ zro-telemetry.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
